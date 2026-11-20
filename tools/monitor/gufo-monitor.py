@@ -3085,7 +3085,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _share_continue(self, shares, module, share: dict, owner_prefs: dict, body: dict):
         """The next model round of a reply whose tools the asker's browser has run: `extra` holds the model's calls and their
         results since the question, `turn` the secret the asker got with the reply. It costs no message. The round with
-        index MAX_ROUNDS - 1 is offered no tools, so the reply ends with an answer."""
+        index MAX_ROUNDS - 1 may not call the tools it is sent, so the reply ends with an answer."""
         reply, nonce = body.get("reply"), body.get("turn")
         if not isinstance(reply, int) or isinstance(reply, bool) or not isinstance(nonce, str):
             raise module.ShareError(400, "expected {reply, turn, extra}")
@@ -3110,7 +3110,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.guest_replies.release()
             raise
         payload = module.build_request(shares.context(token) + extra, model, owner_prefs.get("reply_style"), note, tool_note,
-                                       effort, offered if turn.rounds < module.MAX_ROUNDS - 1 else None)
+                                       effort, offered, final=turn.rounds >= module.MAX_ROUNDS - 1)
         self._share_round(shares, module, share, reply, turn, payload)
 
     def _share_round(self, shares, module, share: dict, reply: int, turn, payload: dict):
@@ -3174,7 +3174,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if text or thinking:
                 flush()
             turn.add_usage(usage, timings)
-            keep_open = called and "tools" in payload and asker_here  # nobody is left to run the tools of a page that left
+            # nobody is left to run the tools of a page that left, and the last round may not call them
+            keep_open = called and "tools" in payload and payload.get("tool_choice") != "none" and asker_here
         except module.ShareError:
             raise
         except OSError:

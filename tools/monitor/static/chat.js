@@ -772,7 +772,7 @@ document.addEventListener('paste', (event) => {
 
 // ---------------------------------------------------------------- sending
 
-const MAX_ROUNDS = 6;  // model calls per message with tools on; the last one gets none
+const MAX_ROUNDS = 6;  // model calls per message with tools on; the last one may not call them
 
 // POSTs the chat and reads Gufo's server-sent events: onDelta gets each delta ({content,
 // reasoning_content, tool_calls}); the usage and timings chunks and the assembled tool calls
@@ -817,7 +817,7 @@ function cancelRun(id) {
 function stopped() { return new DOMException('The reply was stopped.', 'AbortError'); }
 function fatal(message) { return Object.assign(new Error(message), { fatal: true }); }
 
-async function streamCompletion({ model, messages, effort, tools, signal, onDelta }) {
+async function streamCompletion({ model, messages, effort, tools, toolChoice, signal, onDelta }) {
   const result = { usage: null, timings: null, toolCalls: [] };
   let runId = null;
   let handled = 0;      // events of the reply taken so far
@@ -913,6 +913,7 @@ async function streamCompletion({ model, messages, effort, tools, signal, onDelt
       model, messages, stream: true, stream_options: { include_usage: true },
       ...(effort ? { reasoning_effort: effort } : {}),
       ...(tools ? { tools } : {}),
+      ...(tools && toolChoice ? { tool_choice: toolChoice } : {}),
     }),
   });
   let response = await pending;
@@ -1160,6 +1161,8 @@ async function send(edit = null) {
   try {
     for (let round = 0; ; round++) {
       if (steerQueue.length) deliverSteering();
+      // The tools stay in the request even when the model may no longer call them: the prompt, and
+      // so its cache, is the same as the round before, and a call it still writes is cut by Gufo.
       const useTools = allowed.size > 0 && round < MAX_ROUNDS;
       let roundText = '';
       let separated = !reply.content;  // a blank line between the texts of two rounds
@@ -1173,7 +1176,8 @@ async function send(edit = null) {
       try {
         streamed = await streamCompletion({
         model, messages: outgoing, effort: talk?.active ? 'none' : $('effort').value, signal: roundControl.signal,
-        tools: useTools ? toolkit.schemas(allowed) : undefined,
+        tools: allowed.size > 0 ? toolkit.schemas(allowed) : undefined,
+        toolChoice: allowed.size > 0 && !useTools ? 'none' : undefined,
         onDelta: (delta) => {
           if (!delta.content && !delta.reasoning_content) return;
           firstAt ??= performance.now();
@@ -1252,6 +1256,7 @@ async function send(edit = null) {
         return result;
       }));
       calls.forEach(({ call }, index) => outgoing.push({ role: 'tool', tool_call_id: call.id, content: results[index].text }));
+      if (round + 1 >= MAX_ROUNDS) outgoing[outgoing.length - 1].content += '\n\n[No more tool calls are possible in this reply: answer now from what was found.]';
       $('status').textContent = '';
     }
   } catch (error) {

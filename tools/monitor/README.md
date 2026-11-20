@@ -111,7 +111,7 @@ to the library. Only those two read-only tools are reachable: not `list_library`
 The tools run where they run in your chat, in a browser: the browser of the visitor who asked. The model asks for a tool, that
 visitor's page runs it (web requests from their browser, library calls through the link, Python in their browser's sandbox, its
 runtime served under the link while the room offers Python) and sends the results back for the next model round, up to 6 rounds
-a reply, the last without tools; everyone else watches the steps and the answer appear in the room. The monitor offers the model
+a reply, the last one may not call tools (they stay in its request, with `tool_choice` none); everyone else watches the steps and the answer appear in the room. The monitor offers the model
 only the room's tools, takes back only well-formed calls of them with their results (sizes capped), and only from the page that
 asked (each reply has its own secret turn), counts the rounds, writes the reply, the thinking and the stats itself (from the
 model's own usage

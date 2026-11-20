@@ -225,7 +225,7 @@ class FakeGufo(http.server.BaseHTTPRequestHandler):
             # it answers. Usage comes with a decode rate, in the two forms servers report it.
             type(self).chat_requests.append(request)
             rounds = sum(1 for m in messages if m.get("role") == "assistant" and m.get("tool_calls"))
-            if request.get("tools"):
+            if request.get("tools") and request.get("tool_choice") != "none":
                 events = [{"choices": [{"delta": {"reasoning_content": "I should search. "}}]},
                           {"choices": [{"delta": {"content": "Let me look."}}]},
                           {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"call_{rounds}", "type": "function",
@@ -1445,7 +1445,7 @@ class ShareRoutesTest(unittest.TestCase):
         transcript = self.call("GET", f"/api/chat/shares/{share['id']}/messages", admin=True)[1]["messages"]
         self.assertEqual(transcript[-1]["steps"], mirrored["steps"])
 
-    def test_the_last_round_of_a_reply_is_offered_no_tools(self):
+    def test_the_last_round_of_a_reply_keeps_the_tools_but_may_not_call_them(self):
         _, token = self.make(tools=["web_search"])
         FakeGufo.chat_requests = []
         status, response, _ = self.fetch("POST", f"/api/share/{token}/chat",
@@ -1457,7 +1457,10 @@ class ShareRoutesTest(unittest.TestCase):
             status, _, _ = self.fetch("POST", f"/api/share/{token}/chat", {"reply": reply, "turn": turn, "extra": extra,
                                                                          "tools": [self.schema("web_search")]})
             self.assertEqual(status, 200, index)
-            self.assertEqual("tools" in FakeGufo.chat_requests[-1], index < 5, index)
+            sent = FakeGufo.chat_requests[-1]
+            self.assertEqual([tool["function"]["name"] for tool in sent["tools"]], ["web_search"], index)
+            self.assertEqual(sent.get("tool_choice") == "none", index == 5, index)
+            self.assertEqual(sent["messages"][-1]["content"].endswith(gm.shares_module().FINAL_ROUND_NOTE), index == 5, index)
             self.assertEqual(self.last(token)["done"], index == 5, index)
         self.assertEqual(self.last(token)["content"], "\n\n".join(["Let me look."] * 5 + ["Found it."]))
         self.assertEqual(len(FakeGufo.chat_requests), 6)

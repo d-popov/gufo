@@ -44,7 +44,7 @@ SEED_BYTES = 4 << 20          # the text of a chat that can be shared: a chat is
 ROOM_TOOLS = ("web_search", "fetch_url", "find_media", "search_library", "read_library", "run_python")
 LIBRARY_TOOLS = ("search_library", "read_library")
 EFFORTS = ("", "none", "low", "medium", "high", "max")   # "": the owner's choice, or the model's default
-MAX_ROUNDS = 6                # model calls of one reply; the last one is offered no tools
+MAX_ROUNDS = 6                # model calls of one reply; the last one may not call tools
 
 # What a visitor may send, and what the model is shown.
 MESSAGE_CHARS = 8000
@@ -362,19 +362,28 @@ def clean_steps(steps, enabled) -> tuple:
     return kept, figures
 
 
+FINAL_ROUND_NOTE = "[No more tool calls are possible in this reply: answer now from what was found.]"
+
+
 def build_request(context: list, model: str, system: str | None, note: str = "", tool_note: str = "", effort: str = "",
-                  tools: list | None = None) -> dict:
+                  tools: list | None = None, final: bool = False) -> dict:
     """The request sent to the model for one round of a reply: the owner's system text, the page's note and its tools' note,
     then the shared conversation (and the reply's tool calls so far). Built from a whitelist: streaming always on, the
-    answer length capped, the effort only when someone chose one, the tools only when offered."""
+    answer length capped, the effort only when someone chose one, the tools only when offered. The `final` round keeps the
+    tools, so the start of its prompt is the previous round's, but may not call them: the last tool result tells the model
+    so, and Gufo cuts a call it still writes."""
     parts = [text.strip() for text in (system, note, tool_note) if isinstance(text, str) and text.strip()]
-    messages = ([{"role": "system", "content": "\n\n".join(parts)}] if parts else []) + context
+    messages = ([{"role": "system", "content": "\n\n".join(parts)}] if parts else []) + list(context)
+    if tools and final and messages and messages[-1].get("role") == "tool":
+        messages[-1] = {**messages[-1], "content": f"{messages[-1]['content']}\n\n{FINAL_ROUND_NOTE}"}
     request = {"model": model, "messages": messages, "stream": True, "stream_options": {"include_usage": True},
                "max_tokens": MAX_TOKENS}
     if effort:
         request["reasoning_effort"] = effort
     if tools:
         request["tools"] = tools
+        if final:
+            request["tool_choice"] = "none"
     return request
 
 

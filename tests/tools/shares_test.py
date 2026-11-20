@@ -636,6 +636,18 @@ class RequestTest(unittest.TestCase):
         tools = [{"type": "function", "function": {"name": "web_search", "description": "", "parameters": {}}}]
         full = shares.build_request([], "m", None, "", "Tools: search.", "low", tools)
         self.assertEqual((full["reasoning_effort"], full["tools"], full["messages"][0]["content"]), ("low", tools, "Tools: search."))
+        later = [{"role": "user", "content": "Hi"},
+                 {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function",
+                                                                       "function": {"name": "web_search", "arguments": "{}"}}]},
+                 {"role": "tool", "tool_call_id": "c1", "content": "owls"}]
+        final = shares.build_request(later, "m", "Be brief.", "", "", "", tools, final=True)
+        self.assertEqual((final["tools"], final["tool_choice"]), (tools, "none"), "the tools stay, uncallable")
+        self.assertEqual(final["messages"][:-1], [{"role": "system", "content": "Be brief."}] + later[:-1],
+                         "the start of the prompt is the previous round's")
+        self.assertEqual(final["messages"][-1]["content"], f"{later[-1]['content']}\n\n{shares.FINAL_ROUND_NOTE}")
+        self.assertEqual(later[-1]["content"], "owls", "the caller's messages are not changed")
+        self.assertNotIn("tool_choice", shares.build_request(later, "m", None, tools=tools))
+        self.assertNotIn("tools", shares.build_request(later, "m", None, final=True), "no tools, nothing to withdraw")
 
     def test_only_the_rooms_tools_are_offered_from_what_a_page_sends(self):
         enabled = ["web_search", "fetch_url"]
