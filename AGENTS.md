@@ -24,6 +24,12 @@ Stage only task-owned paths before Nix builds; flakes include tracked files.
 Measure performance with `result/bin/gufo` or `build/release/gufo`. Preserve
 compiler/dependency versions when comparing results.
 
+For NPU designs, keep repeated runtime work in IRON `range_` loops; Python
+`range` expands the IR and can make verification and generated C++ compilation
+expensive. Time a cold affected-design build as well as cache reuse. Preserve
+verification and compiler optimization; check phase layouts and emitted
+instructions against the original. See [docs/internal/npu.md](docs/internal/npu.md).
+
 ## Focused tests
 
 Formatting and Python repository checks may run on the editing host; they do
@@ -58,7 +64,8 @@ video generation or duplicate suites for routine edits. A missing-model skip
 is not a quality pass. Broaden checks when shared behavior changes or failures
 expose risk.
 
-Text API functional/regression tests live in [tests/functional/](tests/functional/README.md).
+Text API functional/regression tests live in [tests/functional/](tests/functional/README.md);
+follow [tests/functional/AGENTS.md](tests/functional/AGENTS.md) when adding or changing them.
 Select suites explicitly. Model-specific changes need the affected model/modes;
 use all four profiles only for shared behavior changes. Run correctness on the
 candidate; use main for matched affected timing controls and suspected regressions,
@@ -91,6 +98,7 @@ quality; successful optimizations become the default, without extra switches.
 ## Development
 
 - Keep model code, tests, tools and numerical contracts with their model.
+- Follow [src/core/rust/AGENTS.md](src/core/rust/AGENTS.md) for Rust components.
 - Follow [docs/AGENTS.md](docs/AGENTS.md) when writing or changing documentation.
 - Use the shared Qwen control-token constants for framing; see
   [src/families/qwen/AGENTS.md](src/families/qwen/AGENTS.md). Inspect their definitions

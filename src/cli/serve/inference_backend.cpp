@@ -47,7 +47,7 @@ std::size_t CountReasoningTokens(
     const ext::ReasoningMarkup& reasoning,
     const std::function<std::string(tokenization::TokenId)>& decode) {
   using State = TextGenerationBackend::InitialOutputState;
-  if (initial == State::kContent || reasoning.close.empty() ||
+  if (TextGenerationBackend::IsContent(initial) || reasoning.close.empty() ||
       (initial == State::kAuto && reasoning.open.empty()))
     return 0;
   // The parsers match delimiters in text, and tokens at their edges can merge
@@ -163,7 +163,8 @@ struct InferenceBackend::Impl {
       bool cache_prompt = true, std::size_t cache_prefix_tokens = 0,
       const std::vector<std::string>& stop_sequences = {},
       InitialOutputState initial = InitialOutputState::kContent,
-      std::size_t session_class = 0, bool cache_persist = true) const {
+      std::size_t session_class = 0, bool cache_persist = true,
+      bool chat_template = false) const {
     Result result;
     result.prompt_tokens = prompt_tokens.size();
     result.client_id = client_id.empty() ? "anonymous" : client_id;
@@ -188,6 +189,7 @@ struct InferenceBackend::Impl {
             .cache_prefix_tokens = cache_prefix_tokens,
             .stop_sequences = stop_sequences,
             .session_class = session_class,
+            .chat_template = chat_template,
         });
     ScheduledGenerationRequest generation(std::move(current),
                                           std::move(request), initial);
@@ -206,7 +208,6 @@ InferenceBackend::~InferenceBackend() = default;
 #if defined(ENGINE_ENABLE_HIP)
 bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
                             std::string* error, std::size_t session_count,
-                            TextPrefillPolicy prefill_policy,
                             TextSchedulerPolicy scheduler_policy,
                             const TextDiskCacheConfig& disk_cache_config,
                             TextRunnerRamCacheOptions ram_cache_config,
@@ -277,7 +278,7 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
                   std::move(runner_disk_cache), ram_cache_config);
     new_state->classes = SessionClassSet(std::move(session_classes));
     new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
+        std::move(runner_pool), scheduler_policy);
     {
       const std::lock_guard<std::mutex> lock(impl_->state_mutex);
       impl_->state = std::move(new_state);
@@ -293,16 +294,25 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
   }
 }
 
-bool InferenceBackend::load(
-    const std::string& model_path, std::string* error,
-    std::uint32_t max_context, std::size_t session_count,
-    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
-    const TextSpeculativeConfig& speculative_config,
-    const TextDiskCacheConfig& disk_cache_config,
-    const std::string& vision_model_path,
-    TextRunnerRamCacheOptions ram_cache_config, bool enable_yarn,
-    std::vector<TextSessionClass> session_classes,
-    const PrepareRunnerOptions& prepare_runner_options) {
+bool InferenceBackend::load(const std::string& model_path, std::string* error,
+                            std::uint32_t max_context,
+                            std::size_t session_count,
+                            TextSchedulerPolicy scheduler_policy,
+                            const TextSpeculativeConfig& speculative_config,
+                            const TextDiskCacheConfig& disk_cache_config,
+                            const std::string& vision_model_path,
+                            TextRunnerRamCacheOptions ram_cache_config,
+                            bool enable_yarn,
+                            std::vector<TextSessionClass> session_classes,
+                            const PrepareRunnerOptions& prepare_runner_options,
+                            const LoadProgress& on_progress) {
+  // Stage boundaries, as rough shares of a typical load: the runner loads the
+  // weights, then the sessions are prepared and the disk tier is walked.
+  const auto report = [&](double progress, std::string_view message) {
+    if (on_progress)
+      on_progress(progress, message);
+  };
+  report(0.0, "Opening model");
   if (!session_classes.empty()) {
     // The model and its shared scratch are sized for the largest class.
     const auto totals = SessionClassSet(session_classes).totals();
@@ -343,17 +353,18 @@ bool InferenceBackend::load(
       !prepare_runner_options(*provider, *reader, &options, error)) {
     return false;
   }
+  report(0.05, "Loading weights");
   auto runner = provider->create(options, error);
   if (runner == nullptr) {
     return false;
   }
-  return load(std::move(runner), error, session_count, prefill_policy,
-              scheduler_policy, disk_cache_config, ram_cache_config,
-              std::move(session_classes));
+  report(0.9, "Preparing sessions and cache");
+  return load(std::move(runner), error, session_count, scheduler_policy,
+              disk_cache_config, ram_cache_config, std::move(session_classes));
 }
 #else
 bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner>,
-                            std::string* error, std::size_t, TextPrefillPolicy,
+                            std::string* error, std::size_t,
                             TextSchedulerPolicy, const TextDiskCacheConfig&,
                             TextRunnerRamCacheOptions,
                             std::vector<TextSessionClass>) {
@@ -362,12 +373,12 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner>,
 }
 
 bool InferenceBackend::load(const std::string&, std::string* error,
-                            std::uint32_t, std::size_t, TextPrefillPolicy,
-                            TextSchedulerPolicy, const TextSpeculativeConfig&,
+                            std::uint32_t, std::size_t, TextSchedulerPolicy,
+                            const TextSpeculativeConfig&,
                             const TextDiskCacheConfig&, const std::string&,
                             TextRunnerRamCacheOptions, bool,
                             std::vector<TextSessionClass>,
-                            const PrepareRunnerOptions&) {
+                            const PrepareRunnerOptions&, const LoadProgress&) {
   SetError(error, "HIP engine is disabled");
   return false;
 }
@@ -462,6 +473,18 @@ std::vector<InferenceBackend::SessionPeek> InferenceBackend::session_peeks()
                           : std::vector<SessionPeek>{};
 #else
   return {};
+#endif
+}
+
+std::optional<InferenceBackend::SharedState> InferenceBackend::shared_state()
+    const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state == nullptr)
+    return std::nullopt;
+  return state->scheduler->SharedStateSnapshot();
+#else
+  return std::nullopt;
 #endif
 }
 
@@ -662,7 +685,7 @@ InferenceBackend::Result InferenceBackend::chat(
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
   if (request.reasoning.budget_tokens &&
-      initial != TextGenerationBackend::InitialOutputState::kContent)
+      !TextGenerationBackend::IsContent(initial))
     effective_sampling.reasoning_budget =
         state->scheduler->runner().BuildReasoningBudget(
             *request.reasoning.budget_tokens, prompt->tokens, initial);
@@ -671,7 +694,7 @@ InferenceBackend::Result InferenceBackend::chat(
       effective_sampling, is_cancelled, on_token, request.client_id,
       std::move(prompt->context), request.cache_prompt,
       prompt->cache_prefix_tokens, request.stop_sequences, initial,
-      session_class, request.cache_persist);
+      session_class, request.cache_persist, true);
 #else
   (void)request;
   (void)max_tokens;
@@ -757,7 +780,7 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
   if (request.reasoning.budget_tokens &&
-      initial != TextGenerationBackend::InitialOutputState::kContent)
+      !TextGenerationBackend::IsContent(initial))
     effective_sampling.reasoning_budget =
         state->scheduler->runner().BuildReasoningBudget(
             *request.reasoning.budget_tokens, prompt->tokens, initial);
@@ -777,6 +800,7 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
           .stop_sequences = request.stop_sequences,
           .return_progress = request.return_progress,
           .session_class = session_class,
+          .chat_template = true,
       });
   return std::make_shared<Impl::ScheduledGenerationRequest>(
       state, std::move(scheduled_request), initial, tool_format,

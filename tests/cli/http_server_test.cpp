@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -340,6 +341,31 @@ void TestFramingAndMetrics() {
   }
   ExpectStatus(server.Send("POST /echo\r\n\r\n"), 400);
   ExpectStatus(server.Send("POST /echo HTTP/1.1 extra\r\n\r\n"), 400);
+  // RFC 9112 2.2: a bare LF ends a line and one empty line before the request
+  // line is ignored; the request line needs single spaces and a token
+  // method, and field values no control bytes.
+  ExpectStatus(server.Send("GET /health HTTP/1.1\nHost: a\n\n"), 200);
+  ExpectStatus(server.Send("\r\nGET /health HTTP/1.1\r\n\r\n"), 200);
+  using std::string_view_literals::operator""sv;
+  for (const std::string_view request :
+       {"GET  /health HTTP/1.1\r\n\r\n"sv, "GET\t/health HTTP/1.1\r\n\r\n"sv,
+        "G@T /health HTTP/1.1\r\n\r\n"sv,
+        "GET /health HTTP/1.1\r\nX: a\x01"
+        "b\r\n\r\n"sv,
+        "GET /health HTTP/1.1\r\nX: a\0b\r\n\r\n"sv,
+        "\r\n\r\nGET /health HTTP/1.1\r\n\r\n"sv}) {
+    ExpectStatus(server.Send(request, true), 400);
+  }
+  // At most 100 header fields; more get 431 (RFC 6585 5).
+  std::string fields;
+  for (int i = 0; i < 100; ++i) {
+    fields += "X-" + std::to_string(i) + ": v\r\n";
+  }
+  ExpectStatus(server.Send("GET /health HTTP/1.1\r\n" + fields + "\r\n"), 200);
+  const auto too_many =
+      server.Send("GET /health HTTP/1.1\r\n" + fields + "X: v\r\n\r\n");
+  ExpectStatus(too_many, 431);
+  assert(too_many.find("request_header_fields_too_large") != std::string::npos);
   ExpectStatus(
       server.Send("POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nx", true),
       400);
@@ -2521,13 +2547,19 @@ std::string SendParts(const std::string& host, int port,
   return response;
 }
 
-void ExpectLoading(const std::string& response) {
+// `progress` and `message` are the top-level fields llama-swap v269 and later
+// read from a not-ready health reply (#957).
+void ExpectLoading(const std::string& response,
+                   std::string_view progress = R"("progress":0,)",
+                   std::string_view message = "Loading model") {
   ExpectStatus(response, 503);
   assert(response.find("\r\nRetry-After: 1\r\n") != std::string::npos);
   const auto body = response.substr(response.find("\r\n\r\n") + 4);
   assert(body ==
          R"({"error":{"message":"Loading model","type":"unavailable_error",)"
-         R"("code":"loading"}})");
+         R"("code":"loading"},)" +
+             std::string(progress) + R"("message":")" + std::string(message) +
+             R"("})");
 }
 
 void TestLoadingResponder() {
@@ -2572,6 +2604,16 @@ void TestLoadingResponder() {
   ExpectLoading(
       SendParts("127.0.0.1", port, {"GET /hea", "lth HTTP/1.1\r\n", "\r\n"}));
 
+  // Later replies report the latest stage; progress stays within [0, 1].
+  loading.SetProgress(0.05, "Loading weights");
+  ExpectLoading(SendParts("127.0.0.1", port, {"GET /ready HTTP/1.1\r\n\r\n"}),
+                R"("progress":0.05,)", "Loading weights");
+  loading.SetProgress(7.0, "Preparing sessions and cache");
+  ExpectLoading(SendParts("127.0.0.1", port, {"GET /health HTTP/1.1\r\n\r\n"}),
+                R"("progress":1,)", "Preparing sessions and cache");
+  loading.SetProgress(std::nan(""), "Loading model");
+  ExpectLoading(SendParts("127.0.0.1", port, {"GET / HTTP/1.1\r\n\r\n"}));
+
   // The port is held: the real server cannot bind it until stop().
   {
     HttpServer early("127.0.0.1", port, nullptr);
@@ -2612,6 +2654,18 @@ void TestLoadingResponder() {
     RunningServer owner;
     LoadingResponder blocked("127.0.0.1", owner.server.port());
     assert(!blocked.listening());
+    ExpectStatus(owner.Send("GET /health HTTP/1.1\r\n\r\n"), 200);
+  }
+
+  // A second server on a port one already serves fails at bind() and names
+  // the port; on Windows SO_REUSEADDR alone would let it share the listener.
+  {
+    RunningServer owner;
+    HttpServer second("127.0.0.1", owner.server.port(), nullptr);
+    std::string why;
+    assert(!second.start(&why));
+    assert(why.find(std::to_string(owner.server.port())) != std::string::npos);
+    assert(why.find("already in use") != std::string::npos);
     ExpectStatus(owner.Send("GET /health HTTP/1.1\r\n\r\n"), 200);
   }
 
