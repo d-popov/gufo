@@ -186,8 +186,9 @@ not ticked is refused. **Stop** cancels the reply and whatever its tools were do
 server and the monitor fetch nothing. A browser can only read a response when the site allows
 it (CORS), so `fetch_url` asks the site directly, without cookies, and works for Wikipedia,
 GitHub, Hacker News and other public APIs. A site that does not allow it, and every search,
-is read through the public reader [r.jina.ai](https://r.jina.ai) (DuckDuckGo Lite for
-search), which then sees that URL or query; those steps are labelled "via r.jina.ai" in the
+is read through the public reader [r.jina.ai](https://r.jina.ai) (a search tries DuckDuckGo, Brave, Bing and DuckDuckGo
+Lite in turn until one returns results, and asks first those the reader has not just refused; it blocks an engine for
+everyone when it sees abuse), which then sees that URL or query; those steps are labelled "via r.jina.ai" in the
 thread, and it limits anonymous use to about 20 requests a minute. Set `READER` to `''` in
 `static/webtools.js` to use only sites that allow direct reads (and no search). Local,
 private and IP-address URLs are never fetched, and page text is marked as untrusted in the

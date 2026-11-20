@@ -4,13 +4,23 @@
 // the inference server never fetches anything. A page can only read a response when the
 // site allows it (CORS), so fetch_url asks the site directly first, without cookies. A
 // site that does not allow it is read through the public reader at READER instead, which
-// then sees that URL; every such step is labelled. web_search is a DuckDuckGo Lite page
-// read the same way, because no search engine allows browser reads. Set READER to ''
-// to use only sites that allow it (and no search).
+// then sees that URL; every such step is labelled. web_search reads a search engine's result
+// page the same way, because no search engine allows browser reads: the engines of SEARCH are
+// tried in order until one returns results. Set READER to '' to use only sites that allow
+// it (and no search).
 
 window.GufoWebTools = (() => {
   const READER = 'https://r.jina.ai/';
-  const SEARCH = 'https://lite.duckduckgo.com/lite/?q=';
+  // Result pages the reader can fetch. The reader blocks an engine for everyone for a while when
+  // it sees abuse, and engines turn it away with a challenge page; either way the next one
+  // answers. `own` lists the sites whose links are the engine's, not results.
+  const SEARCH = [
+    { name: 'DuckDuckGo', url: 'https://html.duckduckgo.com/html/?q=', own: ['duckduckgo.com', 'duck.co', 'spreadprivacy.com'] },
+    { name: 'Brave', url: 'https://search.brave.com/search?q=', own: ['brave.com'] },
+    { name: 'Bing', url: 'https://www.bing.com/search?q=', own: ['bing.com', 'microsoft.com', 'live.com', 'msn.com', 'office.com'] },
+    { name: 'DuckDuckGo Lite', url: 'https://lite.duckduckgo.com/lite/?q=', own: ['duckduckgo.com', 'duck.co', 'spreadprivacy.com'] },
+  ];
+  const SEARCH_REST_MS = 5 * 60 * 1000;  // an engine the reader refused is not asked again this long
   const MAX_BYTES = 2 * 1024 * 1024;
   const TIMEOUT_MS = 20000;
   const DEFAULT_CHARS = 8000;
@@ -190,19 +200,58 @@ window.GufoWebTools = (() => {
         response = await get(READER + target.href, inner, 'text/plain, */*;q=0.1');
       } catch (error) {
         if (inner.aborted) throw error;
-        throw new ToolError('could not reach the reader (r.jina.ai)');
+        throw Object.assign(new ToolError('could not reach the reader (r.jina.ai)'), { readerDown: true });
       }
-      if (response.status === 429) throw new ToolError('the reader (r.jina.ai) rate limit is reached; try again in a minute');
+      if (response.status === 429) {
+        throw Object.assign(new ToolError('the reader (r.jina.ai) rate limit is reached; try again in a minute'),
+          { readerDown: true });
+      }
       if (!response.ok) throw new ToolError(`the reader (r.jina.ai) failed (HTTP ${response.status})`);
       return { text: await readBody(response), via: 'reader' };
     });
   }
 
-  // DuckDuckGo wraps result links in a redirect; the model needs the real addresses.
+  // Engines wrap result links in a redirect (DuckDuckGo: uddg=, Bing: u=a1 and base64); the
+  // model needs the real addresses. Images are dropped: their data addresses fill the page.
+  function unwrapBing(match, encoded) {
+    try {
+      const padded = encoded.replace(/-/g, '+').replace(/_/g, '/');
+      const target = atob(padded + '='.repeat((4 - (padded.length % 4)) % 4));
+      return /^https?:\/\/[\x21-\x7e]+$/.test(target) ? target : match;
+    } catch { return match; }
+  }
+
   function unwrapSearchLinks(text) {
-    return text.replace(/https?:\/\/duckduckgo\.com\/l\/\?uddg=([^&)\s]+)[^)\s]*/g, (match, encoded) => {
-      try { return decodeURIComponent(encoded); } catch { return match; }
-    });
+    return text
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+      .replace(/\[\]\([^)]*\)/g, '')
+      .replace(/https?:\/\/duckduckgo\.com\/l\/\?uddg=([^&)\s]+)[^)\s]*/g, (match, encoded) => {
+        try { return decodeURIComponent(encoded); } catch { return match; }
+      })
+      .replace(/https?:\/\/www\.bing\.com\/ck\/a\?[^)\s]*?[?&]u=a1([\w-]+)[^)\s]*/g, unwrapBing);
+  }
+
+  // The links of a result page that lead to a result: titled links to a site that is not the
+  // engine's or its owner's, and not the privacy, terms and help links of a page's footer.
+  const FOOTER = /^\W*(privacy|terms|legal|cookies?|help|feedback|about|contact|advertis|sign in|settings|skip|accessibility)/i;
+  const CHALLENGE = /verif(y|ying)\b.{0,20}\b(you|your|request|browser)|captcha|unusual traffic|not a robot|checking your browser|AbuseAlleviation|access denied|just a moment|enable javascript/i;
+
+  function resultLinks(text, own) {
+    const links = [];
+    for (const [, title, address] of text.matchAll(/\[([^\]]{3,})\]\((https?:\/\/[^)\s]+)[^)]*\)/g)) {
+      let host;
+      try { host = new URL(address).hostname; } catch { continue; }
+      if (own.some((domain) => host === domain || host.endsWith(`.${domain}`)) || FOOTER.test(title)) continue;
+      links.push(address);
+    }
+    return links;
+  }
+
+  // Whether the page is results: a challenge or error page says so, and has at most a few
+  // footer links that are not results; a real page has several links, whatever its snippets say.
+  function hasResults(text, own) {
+    const links = resultLinks(text, own);
+    return links.length > 0 && (links.length >= 3 || !CHALLENGE.test(text));
   }
 
   function clamp(value) {
@@ -217,11 +266,33 @@ window.GufoWebTools = (() => {
     return { text: clip(found.text, maxChars), via: found.via };
   }
 
+  const resting = new Map();  // engine name -> when the reader may be asked for it again
+
   async function webSearch(args, signal) {
     const query = String(args?.query ?? '').trim();
     if (!query) throw new ToolError('the query is empty');
-    const found = await reader(new URL(SEARCH + encodeURIComponent(query)), signal);
-    return { text: clip(unwrapSearchLinks(found.text), SEARCH_CHARS), via: found.via };
+    // An engine the reader just refused goes last: it is still tried when nothing else answers.
+    const now = Date.now();
+    const asleep = (engine) => (resting.get(engine.name) ?? 0) > now;
+    const order = [...SEARCH.filter((engine) => !asleep(engine)), ...SEARCH.filter(asleep)];
+    const failures = [];
+    for (const engine of order) {
+      let found;
+      try {
+        found = await reader(new URL(engine.url + encodeURIComponent(query)), signal);
+      } catch (error) {
+        if (signal?.aborted || !(error instanceof ToolError)) throw error;
+        // The reader unreachable or out of requests would fail the next engine too.
+        if (error.readerDown) throw error;
+        resting.set(engine.name, Date.now() + SEARCH_REST_MS);
+        failures.push(`${engine.name}: ${error.message}`);
+        continue;
+      }
+      const text = unwrapSearchLinks(found.text);
+      if (hasResults(text, engine.own)) return { text: clip(text, SEARCH_CHARS), via: found.via };
+      failures.push(`${engine.name}: no results`);
+    }
+    throw new ToolError(`no search engine answered (${failures.join('; ')})`);
   }
 
   function https(value, hosts) {

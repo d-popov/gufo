@@ -16,7 +16,7 @@ function load(handler) {
   };
   const window = {};
   vm.runInNewContext(source, {
-    window, fetch, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, TextDecoder, Uint8Array,
+    window, fetch, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, TextDecoder, Uint8Array, atob, Date,
   });
   return { tools: window.GufoWebTools, calls };
 }
@@ -107,7 +107,7 @@ function reply(body, { status = 200, type = 'application/json', url = '' } = {})
     assert.match(cut, /\[truncated: first 100 of 50,000 characters\]$/);
   }
 
-  // Search reads one DuckDuckGo Lite page through the reader and hands back real addresses.
+  // Search reads a result page through the reader and hands back real addresses.
   {
     const page = '1.[Qwen](https://duckduckgo.com/l/?uddg=https%3A%2F%2Fgithub.com%2FQwenLM%2FQwen3.8&rut=abc123) text\n'
       + '2.[Other](https://example.org/direct) text';
@@ -115,11 +115,89 @@ function reply(body, { status = 200, type = 'application/json', url = '' } = {})
     const result = await tools.run('web_search', { query: 'qwen 3.8 & more' });
     assert.equal(result.via, 'reader');
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, 'https://r.jina.ai/https://lite.duckduckgo.com/lite/?q=qwen%203.8%20%26%20more');
+    assert.equal(calls[0].url, 'https://r.jina.ai/https://html.duckduckgo.com/html/?q=qwen%203.8%20%26%20more');
     assert.match(result.text, /\[Qwen\]\(https:\/\/github\.com\/QwenLM\/Qwen3\.8\) text/);
     assert.doesNotMatch(result.text, /duckduckgo\.com\/l\//);
     assert.match(result.text, /example\.org\/direct/);
     assert.match((await tools.run('web_search', { query: '   ' })).text, /query is empty/);
+  }
+
+  // An engine the reader refuses, or that answers with a challenge page, is followed by the next;
+  // the refused one is not asked first again, and pictures are left out of what is returned.
+  {
+    const brave = '![Image 1](https://imgs.search.brave.com/' + 'x'.repeat(300) + ')\n'
+      + '[![Image 2](https://imgs.search.brave.com/y)](https://brave.example/hidden)\n'
+      + '[Owls of Sofia](https://example.org/owls) A page about owls.';
+    const { tools, calls } = load((url) => {
+      if (url.includes('html.duckduckgo.com')) return reply('blocked until later', { status: 403, type: 'text/plain' });
+      if (url.includes('search.brave.com')) return reply(brave, { type: 'text/plain' });
+      return reply('', { status: 500, type: 'text/plain' });
+    });
+    const first = await tools.run('web_search', { query: 'owls' });
+    assert.equal(first.ok, true);
+    assert.deepEqual(calls.map((call) => new URL(call.url.slice('https://r.jina.ai/'.length)).hostname),
+      ['html.duckduckgo.com', 'search.brave.com']);
+    assert.match(first.text, /\[Owls of Sofia\]\(https:\/\/example\.org\/owls\)/);
+    assert.doesNotMatch(first.text, /imgs\.search\.brave\.com|hidden/);
+    calls.length = 0;
+    await tools.run('web_search', { query: 'owls again' });
+    assert.deepEqual(calls.map((call) => new URL(call.url.slice('https://r.jina.ai/'.length)).hostname),
+      ['search.brave.com'], 'the engine that was refused is not asked first');
+  }
+
+  // Bing hides each address in a redirect; the model gets the real one.
+  {
+    const target = 'https://example.org/room?a=1&b=2';
+    const encoded = Buffer.from(target).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const bing = `1. [Room](https://www.bing.com/ck/a?!&&p=abc&ptn=3&u=a1${encoded}&ntb=1) text`;
+    const { tools } = load((url) => (url.includes('www.bing.com') ? reply(bing, { type: 'text/plain' })
+      : reply('Verifying your request', { type: 'text/plain' })));
+    const result = await tools.run('web_search', { query: 'room' });
+    assert.equal(result.ok, true);
+    assert.match(result.text, /\[Room\]\(https:\/\/example\.org\/room\?a=1&b=2\) text/);
+  }
+
+  // Every engine turning the search away is reported by name; a reader that is out of requests
+  // ends the search at once, since the next engine would meet the same limit.
+  {
+    const { tools, calls } = load(() => reply('Verifying your browser', { type: 'text/plain' }));
+    const failed = await tools.run('web_search', { query: 'x' });
+    assert.equal(failed.ok, false);
+    assert.match(failed.text, /^Error: no search engine answered \(DuckDuckGo: no results; Brave: no results; Bing: no results; DuckDuckGo Lite: no results\)/);
+    assert.equal(calls.length, 4);
+    const limited = load(() => reply('slow down', { status: 429, type: 'text/plain' }));
+    const result = await limited.tools.run('web_search', { query: 'x' });
+    assert.match(result.text, /rate limit/);
+    assert.equal(limited.calls.length, 1);
+  }
+
+  // A challenge or error page is not results even when it links somewhere: Bing's carries its
+  // owner's privacy page, DuckDuckGo's its own. The engines after them are still asked.
+  {
+    const challenge = {
+      'www.bing.com': 'Verifying your browser\n[Privacy](https://privacy.microsoft.com/en-us/privacystatement) '
+        + '[Microsoft Services Agreement](https://www.microsoft.com/servicesagreement) '
+        + '[Help](https://go.microsoft.com/fwlink/?linkid=1)',
+      'html.duckduckgo.com': 'Unfortunately, bots use DuckDuckGo too. Please complete the following challenge '
+        + '[Terms](https://duckduckgo.com/terms) [Learn more](https://duckduckgo.com/duckduckgo-help-pages/) captcha',
+    };
+    const { tools, calls } = load((url) => {
+      const host = new URL(url.slice('https://r.jina.ai/'.length)).hostname;
+      if (host === 'search.brave.com') return reply('[Owls](https://example.org/owls) text', { type: 'text/plain' });
+      return reply(challenge[host] ?? 'error', { type: 'text/plain' });
+    });
+    const result = await tools.run('web_search', { query: 'owls' });
+    assert.equal(result.ok, true);
+    assert.match(result.text, /example\.org\/owls/);
+    assert.equal(calls.length, 2, 'the DuckDuckGo challenge fell through, Brave answered');
+    const bing = load((url) => (url.includes('www.bing.com') ? reply(challenge['www.bing.com'], { type: 'text/plain' })
+      : reply('error', { status: 500, type: 'text/plain' })));
+    const failed = await bing.tools.run('web_search', { query: 'owls' });
+    assert.match(failed.text, /Bing: no results/);
+    // A real page about captchas still passes: several result links outweigh one word.
+    const about = load(() => reply('[Solver one](https://a.example/1) [Solver two](https://b.example/2) [Solver three](https://c.example/3) CAPTCHA solvers',
+      { type: 'text/plain' }));
+    assert.equal((await about.tools.run('web_search', { query: 'captcha' })).ok, true);
   }
 
   // Unknown tools and malformed arguments are answered, not thrown.
