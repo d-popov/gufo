@@ -1062,7 +1062,13 @@ the backend cannot constrain sampling, an unmet `required` choice still returns
 Stops and token limits terminate normally. Responses streams may retain a partial
 call with `status: "incomplete"`; clients must execute only completed calls.
 With no tools or `tool_choice:"none"`, tool markers are ordinary text and do
-not interrupt reasoning or delay streaming.
+not interrupt reasoning or delay streaming. The exception is a request whose
+history holds tool calls or tool results, such as a client's final round with
+its tools withdrawn: the model, primed by that history, still writes calls. The
+answer is cut at the first unquoted call opener and the whitespace before it,
+in streamed and buffered responses alike; a split opener waits for its next
+bytes. No tool call is returned, and the server logs a WARN `[chat]` line for
+each cut turn. Reasoning text is not cut.
 
 Stop sequences match accepted output bytes, including reasoning and tool
 markup, before streaming or response parsing. Partial prefixes are buffered;

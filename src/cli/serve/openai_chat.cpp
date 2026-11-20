@@ -174,6 +174,10 @@ struct ToolMarkup {
   bool native{false};
   // Whitespace after an explicit end of reasoning that is framing.
   std::string_view reasoning_separator{"\r\n"};
+  // Openers of calls the request never offered. Set only when no tool is
+  // admitted but the history carries tool activity: the model, primed by it,
+  // writes calls as text. Such a call is markup, never content.
+  ToolMarkerSet orphan_markers;
 };
 
 // The markup of the dialect the request admitted. Other dialects' markers and
@@ -223,6 +227,36 @@ ToolMarkup SelectToolMarkup(const std::optional<std::string>& id) {
       .dialect = dialect,
       .native = true,
   };
+}
+
+// A request that admits no call but whose history holds tool activity, such as
+// a client's final round withdrawn from its tools.
+bool OrphanCallsPossible(const ChatRequest& chat) {
+  if (chat.response_format ||
+      (!chat.tools.empty() &&
+       chat.tool_choice != ChatRequest::ToolChoice::kNone))
+    return false;
+  return std::ranges::any_of(chat.messages, [](const auto& message) {
+    return message.role == tokenization::ChatRole::kTool ||
+           !message.tool_calls.empty();
+  });
+}
+
+ToolMarkup RequestToolMarkup(const std::optional<std::string>& id,
+                             const ChatRequest& chat) {
+  auto markup = SelectToolMarkup(id);
+  if (OrphanCallsPossible(chat))
+    markup.orphan_markers = markup.markers;
+  return markup;
+}
+
+// Records that the model wrote a call the request never offered, which the
+// reply no longer carries; the log is where such turns can be counted.
+void NoteOrphanCall(const ToolMarkup& markup, bool hidden) {
+  if (hidden && !markup.orphan_markers.empty())
+    Logger::Warn("chat",
+                 "tool call written without a declared tool was cut from "
+                 "the reply");
 }
 
 long long Now() {
@@ -2019,6 +2053,22 @@ ParsedGeneration ParseGeneration(
                       part.data() - parsed.text.data(), part.size());
     parsed.text = std::string(part);
     parsed.text_spans = std::move(spans);
+  } else if (!markup.orphan_markers.empty()) {
+    // The request offered no tool, so nothing is parsed: a call the model
+    // still writes is cut at its opener, with the whitespace before it, as the
+    // streamed response holds it back.
+    quotes.Reset(parsed.text);
+    const auto at = EarliestMarker(parsed.text, markup.orphan_markers, quotes);
+    if (at != std::string_view::npos) {
+      const auto prose =
+          TrimTrailing(std::string_view(parsed.text).substr(0, at));
+      std::vector<TextSourceSpan> spans;
+      if (!prose.empty())
+        AppendTextSpans(spans, parsed.text_spans, 0, prose.size());
+      parsed.text.resize(prose.size());
+      parsed.text_spans = std::move(spans);
+      parsed.hide_tool_markup = true;
+    }
   }
   if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
       parsed.tool_calls.empty())
@@ -2451,16 +2501,21 @@ public:
         return StructuredContent();
       }
       const auto offset = pending_offset();
-      const auto found = recognize_tools_
-                             ? EarliestMarker(raw_, markers_, quotes_, offset)
-                             : std::string_view::npos;
+      // With no tool admitted, only a call the request never offered can open
+      // a marker; the buffered parse cuts the same text.
+      const bool orphans = !recognize_tools_ && !markup_.orphan_markers.empty();
+      const auto found =
+          recognize_tools_ ? EarliestMarker(raw_, markers_, quotes_, offset)
+          : orphans
+              ? EarliestMarker(raw_, markup_.orphan_markers, quotes_, offset)
+              : std::string_view::npos;
       const std::size_t marker =
           found == std::string::npos ? std::string::npos : found - offset;
       if (marker != std::string::npos) {
         const auto prose =
             recognize_tools_
                 ? ContentBefore(raw_, offset, found, closers_, quotes_, tools_)
-                : std::string_view(pending_).substr(0, marker);
+                : TrimTrailing(std::string_view(raw_).substr(offset, marker));
         if (!prose.empty() && !Emit(prose, false, prose.data() - raw_.data())) {
           return false;
         }
@@ -2470,14 +2525,23 @@ public:
         return true;
       }
 
-      const std::size_t held =
-          recognize_tools_
-              ? std::min(std::max(HeldMarkerPrefix(raw_, raw_.size(), markers_,
-                                                   quotes_),
-                                  FramingHold(raw_, raw_.size(), offset,
-                                              closers_, quotes_, tools_)),
-                         pending_.size())
-              : 0;
+      std::size_t held = 0;
+      if (recognize_tools_) {
+        held = std::min(
+            std::max(HeldMarkerPrefix(raw_, raw_.size(), markers_, quotes_),
+                     FramingHold(raw_, raw_.size(), offset, closers_, quotes_,
+                                 tools_)),
+            pending_.size());
+      } else if (orphans) {
+        held = std::min(HeldMarkerPrefix(raw_, raw_.size(),
+                                         markup_.orphan_markers, quotes_),
+                        pending_.size());
+        // The whitespace before a call is cut with it, so it waits for the
+        // next byte, as the buffered parse decides.
+        const auto ready_text =
+            std::string_view(raw_).substr(offset, pending_.size() - held);
+        held += ready_text.size() - TrimTrailing(ready_text).size();
+      }
       const std::size_t ready = pending_.size() - held;
       if (ready > 0 && !Emit(pending_.substr(0, ready), false, offset)) {
         return false;
@@ -3019,7 +3083,8 @@ HttpResponse NonStreamingResponse(
     const std::shared_ptr<TextGenerationBackend::GenerationRequest>& generation,
     TextGenerationBackend::InitialOutputState initial_output_state) {
   const auto result = generation->Wait();
-  const auto markup = SelectToolMarkup(generation->ToolDialectId());
+  const auto markup =
+      RequestToolMarkup(generation->ToolDialectId(), request.chat);
   const auto reasoning = generation->ReasoningDelimiters();
   core::Utf8Decoder decoder;
   const auto decoded = decoder.Push(result.text, true);
@@ -3038,6 +3103,7 @@ HttpResponse NonStreamingResponse(
                             result.finish_reason ==
                                 TextGenerationBackend::FinishReason::kStop,
                             markup, quotes);
+  NoteOrphanCall(markup, generated.hide_tool_markup);
 
   json::Value response = json::Value::object();
   response["id"] = RandomId("chatcmpl-");
@@ -3094,7 +3160,8 @@ HttpResponse StreamingResponse(
   const std::string id = RandomId("chatcmpl-");
   const long long created = Now();
   const std::string model = request.model;
-  const auto markup = SelectToolMarkup(generation->ToolDialectId());
+  const auto markup =
+      RequestToolMarkup(generation->ToolDialectId(), request.chat);
   const auto reasoning = generation->ReasoningDelimiters();
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   return {
@@ -3198,6 +3265,7 @@ HttpResponse StreamingResponse(
                     if (!begin() || !filter.Push(piece.text))
                       return false;
                     if (filter.in_tools() && markup.native &&
+                        markup.orphan_markers.empty() &&
                         !tools.Update(StreamingGeneration(filter, request.chat,
                                                           initial_output_state,
                                                           reasoning, markup,
@@ -3227,6 +3295,7 @@ HttpResponse StreamingResponse(
                   quotes, !interrupted);
               if (!tools.Finish(generated.tool_calls, interrupted))
                 return;
+              NoteOrphanCall(markup, generated.hide_tool_markup);
               if (!filter.Finish(generated.hide_tool_markup, generated.text,
                                  generated.reasoning_content)) {
                 return;
@@ -3923,7 +3992,7 @@ HttpResponse CreateCompatibilityResponse(
       std::is_same_v<Output, ResponsesOutput> && sampling.logprobs.has_value();
   auto generation = backend.start_chat(chat, max_tokens, sampling,
                                        request.is_cancelled, stream || observe);
-  const auto markup = SelectToolMarkup(generation->ToolDialectId());
+  const auto markup = RequestToolMarkup(generation->ToolDialectId(), chat);
   const auto reasoning = generation->ReasoningDelimiters();
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   auto timing = std::make_shared<std::string>();
@@ -3998,6 +4067,7 @@ HttpResponse CreateCompatibilityResponse(
                       if (!begin() || !filter.Push(piece.text))
                         return false;
                       return !filter.in_tools() || !markup.native ||
+                             !markup.orphan_markers.empty() ||
                              tools.Update(StreamingGeneration(
                                               filter, chat, initial, reasoning,
                                               markup, quotes, false, true)
@@ -4036,6 +4106,7 @@ HttpResponse CreateCompatibilityResponse(
         generation->Cancel();
         return json::Value();
       }
+      NoteOrphanCall(markup, generated.hide_tool_markup);
       if (!filter.Finish(generated.hide_tool_markup, generated.text,
                          generated.reasoning_content, generated.text_spans)) {
         generation->Cancel();

@@ -4182,6 +4182,83 @@ void TestToolMarkersWhenToolsDisabled() {
         }
 }
 
+// A round withdrawn from its tools still has their calls in its history, and
+// the model writes another. Neither transport may show that call as content,
+// however its bytes are split.
+void TestOrphanToolCallsAreCut() {
+  const std::string prose = "I will open the sites directly.";
+  const std::string call =
+      "<tool_call>\n<function=fetch_url>\n<parameter=url>\nhttps://x\n"
+      "</parameter>\n</function>\n</tool_call>";
+  const std::string history =
+      R"([{"role":"user","content":"find rooms"},
+          {"role":"assistant","content":null,"tool_calls":[{"id":"c1",
+            "type":"function","function":{"name":"web_search",
+            "arguments":"{\"query\":\"q\"}"}}]},
+          {"role":"tool","tool_call_id":"c1","content":"no results"}])";
+  const std::string plain = R"([{"role":"user","content":"find rooms"}])";
+  struct Case {
+    std::string raw;
+    bool tool_history;
+    std::string expected;
+  };
+  const std::vector<Case> cases{
+      {prose + "\n\n" + call, true, prose},
+      {prose + "  \n" + call + "\n" + call, true, prose},
+      {call, true, ""},
+      {"Write `<tool_call>` to call a tool.", true,
+       "Write `<tool_call>` to call a tool."},
+      {"3 < 5 and <b>bold</b>\n", true, "3 < 5 and <b>bold</b>\n"},
+      // Without tool activity nothing primed the model: the text is an answer.
+      {prose + "\n\n" + call, false, prose + "\n\n" + call},
+  };
+  for (const auto& item : cases)
+    for (const bool stream : {false, true})
+      for (const bool bytewise : {false, true}) {
+        auto body = gufo::json::parse(R"({"model":"test-model",
+          "reasoning_effort":"none","messages":[]})");
+        body["messages"] =
+            gufo::json::parse(item.tool_history ? history : plain);
+        body["stream"] = stream;
+        FakeBackend backend;
+        if (bytewise)
+          for (const char byte : item.raw)
+            backend.pieces.emplace_back(1, byte);
+        else
+          backend.pieces = {item.raw};
+        const auto response =
+            gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
+        Expect(response.status == 200, "orphan call request succeeds");
+        std::string text;
+        const auto inspect = [&](const gufo::json::Value& event) {
+          for (const auto& choice : event.find("choices")->items()) {
+            const auto* message = choice.find(stream ? "delta" : "message");
+            if (!message)
+              continue;
+            Expect(!message->contains("tool_calls"),
+                   "a call the request never offered is not an API call");
+            text += message->member_str("content");
+          }
+        };
+        if (stream)
+          response.streaming_body([&](std::string_view chunk) {
+            const auto pos = chunk.find("data: ");
+            if (pos != std::string_view::npos &&
+                !chunk.substr(pos + 6).starts_with("[DONE]"))
+              inspect(gufo::json::parse(chunk.substr(pos + 6)));
+            return true;
+          });
+        else
+          inspect(gufo::json::parse(response.body));
+        if (text != item.expected)
+          std::cerr << "Orphan input: " << item.raw
+                    << "\nExpected: " << item.expected << "\nActual: " << text
+                    << '\n';
+        Expect(text == item.expected,
+               "an orphan call is cut from content, streamed or buffered");
+      }
+}
+
 void TestNativeToolTransports() {
   using gufo::json::Value;
   using Finish = gufo::server::TextGenerationBackend::FinishReason;
@@ -7850,6 +7927,7 @@ int main() {
   TestToolMarkersInsideConstrainedReasoning();
   TestNativeToolImplicitReasoningEnd();
   TestToolMarkersWhenToolsDisabled();
+  TestOrphanToolCallsAreCut();
   TestBracketDenseContent();
   TestStopSequencesAndDefaultFields();
   TestStructuredResponseFormat();
