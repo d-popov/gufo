@@ -400,7 +400,7 @@ public:
         .retained_snapshot_ceiling_bytes = HostSnapshotCeilingBytes(),
         .requires_device_runtime_lock = true,
         .demand_mapped_state_bytes =
-            model_->DemandMappedBytes(mode, max_context_),
+            model_->DemandMappedBytes(SessionMode(), max_context_),
     };
   }
 
