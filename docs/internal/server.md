@@ -1574,11 +1574,15 @@ See the [command line](../cli.md) for supported configuration flags.
 
 **Sticky sessions.** A session is preferred for the client (key name, else peer
 address) that last used it, for 15 minutes. A request that matches no live
-session takes, in order, a session of its own client's, then one preferred by
-nobody (or whose 15 minutes ended), and only then another client's, oldest use
-first. A client therefore finds its conversation where it left it, and its
-cache hits survive other clients' traffic. When every session is preferred, the
-oldest takes the request: preference never makes a request wait.
+session first avoids sessions preferred by another client. Among the rest it
+gives up the cheapest to lose: a session with no live frontier before one
+holding a conversation, work no checkpoint covers last. Where that costs the
+same, the client's own session goes first, oldest use first. A client
+therefore finds its conversation where it left it, its prompt that matches
+nothing does not replace its own earlier conversation while a session holding
+none is free, and its cache hits survive other clients' traffic. When every
+session is preferred, the oldest takes the request: preference never makes a
+request wait.
 
 Admission groups text requests by the socket peer's IP address across chat and
 compatibility endpoints. Caller-provided identity headers do not affect quotas;
