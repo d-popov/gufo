@@ -1667,8 +1667,10 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       constexpr std::size_t kUncoveredTokens = Impl::kUncoveredTokens;
       // A session stays its client's for kClientAffinity after that client
       // used it: others take sessions that are not (or no longer) preferred
-      // first, and a client takes its own before anyone else's. When every
-      // session is preferred by someone, the ordinary order decides.
+      // first. Among slots that cost the same to give up, a client takes its
+      // own: its preference never evicts a live frontier (the client's own
+      // earlier conversation) while a slot holding none is available. When
+      // every session is preferred by someone, the ordinary order decides.
       const auto now = impl_->time();
       const auto taken = [&](const Impl::Entry& e) {
         return !e.owner.empty() && e.owner != client && now < e.owner_until;
@@ -1676,9 +1678,15 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       const auto mine = [&](const Impl::Entry& e) {
         return !client.empty() && e.owner == client && now < e.owner_until;
       };
-      using Rank = std::pair<std::pair<bool, bool>, Impl::Rank>;
+      // taken, uncovered, preservation pending, live frontier, not mine,
+      // deep frontier, least recently used.
+      using Rank =
+          std::tuple<bool, bool, bool, bool, bool, bool, std::uint64_t>;
       const auto rank = [&](const Impl::Entry& e) {
-        return Rank{{taken(e), !mine(e)}, impl_->ColdRank(e)};
+        const auto cold = impl_->ColdRank(e);
+        return Rank{taken(e),          std::get<0>(cold), std::get<1>(cold),
+                    std::get<2>(cold), !mine(e),          std::get<3>(cold),
+                    std::get<4>(cold)};
       };
       std::optional<Rank> selected_rank;
       for (auto& candidate : impl_->entries) {
@@ -1724,10 +1732,10 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                             other->live_tokens == candidate->live_tokens;
                    });
           };
-          if (std::tie(std::get<0>(candidate_rank.second),
-                       std::get<1>(candidate_rank.second)) >
-                  std::tie(std::get<0>(selected_rank->second),
-                           std::get<1>(selected_rank->second)) ||
+          if (std::tie(std::get<1>(candidate_rank),
+                       std::get<2>(candidate_rank)) >
+                  std::tie(std::get<1>(*selected_rank),
+                           std::get<2>(*selected_rank)) ||
               (candidate->live &&
                candidate->live_tokens.size() >= kUncoveredTokens &&
                !impl_->index.HasCheckpoint(

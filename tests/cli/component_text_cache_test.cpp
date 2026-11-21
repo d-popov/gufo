@@ -604,6 +604,41 @@ void ClientKeepsItsSession() {
   now += std::chrono::minutes(16);
   assert(use("b", {19, 20, 21}) == first);
 }
+// A client's preference for its own session never costs it a conversation: a
+// prompt that matches nothing takes a session that holds nothing before the
+// one holding the client's earlier conversation, so that conversation still
+// continues from its live frontier.
+void ClientColdPromptKeepsItsLiveConversation() {
+  auto runner = std::make_shared<Runner>();
+  ComponentTextCache cache(runner, 3, 1 << 22, {});
+  auto now = std::chrono::steady_clock::now();
+  cache.SetTimeForTesting([&] { return now; });
+  struct Use {
+    const void* slot;
+    bool hit;
+  };
+  const auto use = [&](const std::vector<TextRunnerToken>& prompt) {
+    auto lease = cache.Acquire(prompt, {}, {}, true, 0, true, 0, true, "a");
+    auto* slot = &dynamic_cast<State&>(lease->state()).slot;
+    const bool hit = lease->cache_hit();
+    runner->adapter->Append(*slot, prompt, prompt);
+    (void)lease->Commit(prompt, {}, prompt);
+    return Use{slot, hit};
+  };
+  std::vector<TextRunnerToken> conversation(8);
+  std::iota(conversation.begin(), conversation.end(), 1);
+  const auto first = use(conversation);
+  assert(!first.hit);
+  // Unrelated prompts from the same client go to the sessions holding nothing.
+  const auto other = use({20, 21, 22});
+  assert(other.slot != first.slot);
+  const auto another = use({30, 31, 32});
+  assert(another.slot != first.slot && another.slot != other.slot);
+  auto longer = conversation;
+  longer.push_back(9);
+  const auto resumed = use(longer);
+  assert(resumed.hit && resumed.slot == first.slot);
+}
 // A runner whose prefill continues a prompt exactly only from multiples of
 // four (Flash-Next's sparse tiles) ends every step but the last there and
 // rounds its stable and intermediate checkpoints down. A restore then starts
@@ -5004,6 +5039,7 @@ int main() {
   PromptTargetBeforeGridKeepsItsPurpose();
   ColdAcquireResetsOnce();
   ClientKeepsItsSession();
+  ClientColdPromptKeepsItsLiveConversation();
   ColdAssignmentAvoidsDrainingCancelledSlot();
   ColdAssignmentAvoidsDrainingCancelledSlot(true);
   ColdAssignmentKeepsOneDuplicateDeepFrontier();
