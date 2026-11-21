@@ -33,8 +33,9 @@ include_directories(${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 # paths need their own hit-rate measurement before they join the cache.
 include(cmake/CompilerCache.cmake)
 
-# Windows host checks build only the OS leaves, the CPU cache library and
-# their portable tests. The rest of the tree targets Linux only.
+# Windows host checks build only the OS leaves, the CPU cache library with the
+# Rust components it uses, and their portable tests. The rest of the tree
+# targets Linux only.
 option(GUFO_PLATFORM_ONLY
   "Build only the platform leaves, the CPU cache and their portable tests" OFF)
 if (GUFO_PLATFORM_ONLY)
@@ -45,6 +46,7 @@ if (GUFO_PLATFORM_ONLY)
     add_compile_options(-Wall -Wextra -Wpedantic -UNDEBUG)
   endif()
   add_subdirectory(src/core/platform)
+  add_subdirectory(src/core/rust)
   add_subdirectory(src/cache)
   include(CTest)
   if (BUILD_TESTING)
@@ -332,6 +334,20 @@ if (ENGINE_ENABLE_HIP)
   endif()
 endif()
 
+# json::parse (src/core/json.hpp), which builds its values from the events of
+# the Rust parser. The extension host keeps and exports it. The Rust headers
+# stay private, since extensions reach this library through gufo_ext_runtime.
+add_library(gufo_json STATIC src/core/json.cpp)
+target_link_libraries(gufo_json PRIVATE gufo_rust)
+# Test builds check the order of the parser's events.
+if (BUILD_TESTING)
+  if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gufo_json PRIVATE -UNDEBUG)
+  elseif (MSVC)
+    target_compile_options(gufo_json PRIVATE /UNDEBUG)
+  endif()
+endif()
+
 add_library(gufo_diagnostics STATIC
   src/core/diagnostics/gpu_queues.cpp
   src/core/diagnostics/linux_sysfs.cpp
@@ -346,7 +362,7 @@ add_library(gufo_diagnostics STATIC
   src/cli/diagnose/diagnose.cpp
 )
 target_include_directories(gufo_diagnostics PUBLIC ${CMAKE_SOURCE_DIR})
-target_link_libraries(gufo_diagnostics PUBLIC gufo_platform)
+target_link_libraries(gufo_diagnostics PUBLIC gufo_platform gufo_json)
 target_compile_definitions(gufo_diagnostics PRIVATE
   GUFO_REVISION="${GUFO_REVISION}")
 
@@ -388,7 +404,7 @@ add_library(gufo_core STATIC
 )
 target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(gufo_core PUBLIC gufo_platform gufo_npu ICU::uc ICU::i18n
-  Threads::Threads gufo_rust JPEG::JPEG PkgConfig::WEBP CURL::libcurl
+  Threads::Threads gufo_json gufo_rust JPEG::JPEG PkgConfig::WEBP CURL::libcurl
   OpenSSL::Crypto)
 
 # Family libraries come before the model that needs them; they may depend on
@@ -453,11 +469,18 @@ add_subdirectory(src/eval)
 add_library(gufo_llm_cli STATIC
   src/cli/bench/bench.cpp
   src/cli/prompt/prompt.cpp
+  src/cli/runner_cli.cpp
   src/cli/provider_options.cpp
   src/cli/speculative_settings.cpp)
-target_link_libraries(gufo_llm_cli PUBLIC gufo_core gufo_compare gufo_ext_runtime)
+# runner_cli.cpp drives the server backend for runner-only providers.
+target_link_libraries(gufo_llm_cli PUBLIC gufo_core gufo_compare gufo_ext_runtime
+  gufo_serving)
 
 add_subdirectory(src/ext)
+# The extension surface includes json::parse; programs that link the runtime
+# without gufo_core get it here. Projects that build src/ext on its own stay
+# free of Rust.
+target_link_libraries(gufo_ext_runtime PUBLIC gufo_json)
 
 # RFC step 6: the text-serving tier the gufo executable used to compile into
 # itself. Scheduler, runner pool, component text cache and InferenceBackend
@@ -902,10 +925,22 @@ endfunction()
   add_test(NAME json_constraint_test COMMAND json_constraint_test)
   set_tests_properties(json_constraint_test PROPERTIES LABELS "cpu;json;sampling")
 
+  # Compares the Rust JSON Schema compiler with the frozen C++ one in
+  # tests/core/json_schema_reference.hpp; the Rust headers come from gufo_rust.
+  add_executable(json_schema_test tests/core/json_schema_test.cpp)
+  target_link_libraries(json_schema_test PRIVATE gufo_core gufo_rust ICU::uc)
+  add_test(NAME json_schema_test COMMAND json_schema_test)
+  set_tests_properties(json_schema_test PROPERTIES LABELS "cpu;json;sampling;correctness")
+
   add_executable(json_test tests/core/json_test.cpp)
   target_link_libraries(json_test PRIVATE gufo_core)
   add_test(NAME json_test COMMAND json_test)
   set_tests_properties(json_test PROPERTIES LABELS "cpu;json")
+
+  add_executable(json_parse_test tests/core/json_parse_test.cpp)
+  target_link_libraries(json_parse_test PRIVATE gufo_json)
+  add_test(NAME json_parse_test COMMAND json_parse_test)
+  set_tests_properties(json_parse_test PROPERTIES LABELS "cpu;json;correctness")
 
   # The test writes its PNG cases with zlib directly.
   find_package(ZLIB REQUIRED)
@@ -981,7 +1016,7 @@ endfunction()
   # the trace suite simulates RLIMIT_FSIZE
   if (NOT WIN32)
   add_executable(trace_test tests/cli/trace_test.cpp)
-  target_link_libraries(trace_test PRIVATE gufo_logging gufo_platform)
+  target_link_libraries(trace_test PRIVATE gufo_logging gufo_json gufo_platform)
   add_test(NAME trace_test COMMAND trace_test)
   set_tests_properties(trace_test PROPERTIES LABELS "cpu;server;trace")
   endif()
