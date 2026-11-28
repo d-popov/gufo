@@ -22,6 +22,7 @@ namespace gufo::server {
 using ext::TextModelRunner;
 using ext::TextPromptContext;
 using ext::TextRunnerDiskCacheOptions;
+using ext::TextRunnerExpertCacheClaim;
 using ext::TextRunnerState;
 using ext::TextSessionClass;
 
@@ -62,7 +63,11 @@ public:
                        std::vector<ContinuationToken> = {});
     void Invalidate() noexcept;
     [[nodiscard]] std::size_t CaptureBytes() const;
-    [[nodiscard]] std::size_t CaptureBytes(std::size_t boundary) const;
+    // The same for a checkpoint taken at `boundary` inside a prefill pass.
+    // Nullopt when the adapter cannot take one there: the caller captures
+    // at a pass boundary instead. Never a reason to fail the request (#1240).
+    [[nodiscard]] std::optional<std::size_t> CaptureBytes(
+        std::size_t boundary) const;
     [[nodiscard]] std::unique_ptr<ContinuationSnapshot> Capture();
     void PreparePrefill(std::size_t tokens);
     [[nodiscard]] ComponentCacheMetrics Metrics() const;
@@ -87,7 +92,9 @@ public:
   // smaller budget does not refuse what they pin. The RAM limit then becomes
   // the budget plus those pins, within the host ceiling. With `ram_enabled`
   // false, ram_bytes is ignored: no checkpoint stays in RAM and no backing is
-  // committed, unless a disk cache needs some to stage captures.
+  // committed, unless a disk cache needs some to stage captures. A streamed
+  // model's expert cache (`experts`, from the load-time claim) is sized once
+  // the prompt cache's backing exists.
   /// Runs a restore's copies (cache::RestoreCopyRunner), told how long they
   /// would stop the calling thread.
   using RestoreRunner =
@@ -97,7 +104,8 @@ public:
                      std::size_t ram_bytes,
                      const std::optional<TextRunnerDiskCacheOptions>&,
                      bool automatic_ram = false, std::size_t ceiling_bytes = 0,
-                     bool ram_enabled = true);
+                     bool ram_enabled = true,
+                     TextRunnerExpertCacheClaim experts = {});
   // Named session classes, in slot order. Each class binds its slots to its
   // own adapter and keeps every live frontier, checkpoint and disk
   // publication under its own compatibility identity, so a class reuses
@@ -106,11 +114,29 @@ public:
                      std::span<const TextSessionClass>, std::size_t ram_bytes,
                      const std::optional<TextRunnerDiskCacheOptions>&,
                      bool automatic_ram = false, std::size_t ceiling_bytes = 0,
-                     bool ram_enabled = true);
+                     bool ram_enabled = true,
+                     TextRunnerExpertCacheClaim experts = {});
   ~ComponentTextCache();
   /// Replaces the clock client preferences are judged against.
   void SetTimeForTesting(
       std::function<std::chrono::steady_clock::time_point()> time);
+  // Tests only. While one is alive, caches constructed on its thread use
+  // `allowance_bytes` in place of cache::DiskMetadataAllowance and pass their
+  // disk store to `recovered` before fitting recovered checkpoints to it.
+  class DiskMetadataTesting {
+  public:
+    explicit DiskMetadataTesting(
+        std::size_t allowance_bytes,
+        std::function<void(cache::DiskStore&)> recovered = {});
+    ~DiskMetadataTesting();
+    DiskMetadataTesting(const DiskMetadataTesting&) = delete;
+    DiskMetadataTesting& operator=(const DiskMetadataTesting&) = delete;
+    std::size_t allowance_bytes;
+    std::function<void(cache::DiskStore&)> recovered;
+
+  private:
+    const DiskMetadataTesting* previous_;
+  };
   // With `state_tokens`, the session the prompt lands on claims them from
   // the shared state budget (StateAccount::Claim), drawing on
   // `reservation` first. Throws StateMemoryShort when the budget cannot
@@ -161,7 +187,11 @@ public:
   // checkpoints as needed (disk copies stay). Returns the bytes released.
   // Releasing device-mapped pages waits for the device: call it only while
   // no work runs (the idle scheduler).
-  std::size_t RelieveHostPressure(const ext::HostMemorySample& sample);
+  // `reserve` replaces the host reserve when given (a streamed model's
+  // expert-cache floor, TextRunnerPool::Idle).
+  std::size_t RelieveHostPressure(
+      const ext::HostMemorySample& sample,
+      std::optional<std::uint64_t> reserve = std::nullopt);
   // Released beyond the shortfall, so that pressure hovering at the reserve
   // does not release a little on every idle tick.
   static constexpr std::size_t kHostPressureReliefBytes = std::size_t{2} << 30;

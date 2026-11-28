@@ -35,6 +35,32 @@ dedicated carve-out, so holding outstanding state back from host budgets would
 shrink them for nothing), a region allocates its full size with `hipMalloc`,
 zeroed like new pages, and `Ensure` only checks bounds.
 
+## Declaring session state
+
+A model declares the state one session holds (`mem::StateDeclaration`,
+`gufo/ext/state.hpp`) and the core allocates it (`mem::SessionState`). Each
+buffer has a **kind**:
+
+| Kind | Holds | Memory |
+| --- | --- | --- |
+| `kContext` | K/V, compressed K/V, MTP K/V, depth-sized scratch | A region charged to the session's account, `tokens_per_row` tokens per row |
+| `kWhole` | Small row buffers checkpoints share (Flash-Next pooled keys) | A region backed whole at creation |
+| `kFixed` | Recurrent and convolution state, control blocks, draft rows | A zeroed `hip::AllocateDevice` allocation |
+
+The declaration's margin is the account's: the tokens the model backs past
+its frontier. The same declaration gives the runner's claim, so the bytes a
+claim counts cannot drift from what a session allocates: `Bytes()` for
+`per_request_state_bytes` and `ContextBytes()` for
+`demand_mapped_state_bytes` where `mem::DemandMapped()`. `StateBytes::kPages`
+counts what the ledger charges; Flash-Next and Qwen 27B claim `kSize`, as they
+did before declarations, and DeepSeek V4 Flash `kPages`.
+
+What a declaration leaves to the model: state it allocates lazily or swaps
+(Flash-Next rollback rows, Qwen 27B's two recurrent buffers, DeepSeek V4
+Flash's raw window and compressor state), whose bytes the model adds to its
+claim, and every `Ensure`, `MapAhead`, `PrepareWrite` and `Restore` call,
+which stay at the model's write choke point.
+
 ## Page pool
 
 One pool per device (`mem::PagePool`) creates the pages, never frees them while
@@ -96,7 +122,9 @@ the floor for a whole run, and the cache must still grow as far as without
 state pages. Only state pages are lent. When a region needs pages and
 none can be made that way, the pool thread **lends** whole free cache pages to
 it instead: it evicts checkpoints by the cache's pressure order until enough
-2 MiB pages are free, then maps them into the region (cleared first). The
+2 MiB pages are free, then maps them into the region (cleared first). It
+skips the checkpoints an in-flight RAM restore found: the restore pins their
+pages, so evicting them frees nothing and costs the restore (#1432). The
 cache keeps its own mapping of a lent page, unused, and the page returns to it
 when the region releases it. Lending is a map: it never unmaps (which waits
 for the device), unregisters (about 100 ms per 128 MiB, with a device drain)
@@ -127,6 +155,187 @@ With a 100 GiB limit on a 128 GiB host, borrowing took 2 GiB at load and grew
 the cache until Flash-Next's graph instantiation ran out of heap (18 MB free);
 the same host on main kept 14 GB free. Install's
 [memory settings](../install.md#memory-settings) set the limit to cover RAM.
+
+## Shared pages
+
+Rows that grow with the context are append-only: once written, a row never
+changes. A page full of written rows can therefore serve several users at
+once (`mem::SharedPage`, `src/core/hip/state_shared_page.hpp`):
+
+- the session that wrote it, which keeps appending to the last page;
+- the RAM cache, which retains the rows for a checkpoint;
+- other sessions that restore that checkpoint.
+
+**The checkpoint keeps the page, not a copy.** When a capture retains rows
+that live in a region, the cache maps their page a second time in the
+**park** (`mem::PagePark`), an address range of its own, and the checkpoint's
+payload points there. The capture copies nothing and commits no cache
+backing; the ledger charges the payload to the cache budget as it charges a
+copy. The park address stays valid whatever the session does next, so these
+rows need no borrow, guard or preservation copy.
+
+**A session takes a page of its own only when it writes shared rows.**
+Before every write the model calls
+`Region::PrepareWrite(first_row, end_row, kept_rows)`. With no shared page in
+the region it costs one atomic read. Otherwise each page of those rows that
+someone else uses is replaced: by a copy when it holds rows the session still
+needs (the rows before an append or a rewind; every row when rewriting in
+place), by a cleared page otherwise. The copy and the clear run in
+`Region::SettleRemaps`, after the [remap barrier](#remapped-addresses).
+
+**A restore maps the pages.** `Adapter::BeginSharedRestore` gets the park
+addresses of the checkpoint's chunks. For every page they fill completely,
+`Region::Restore(plan)` maps that page into the session; the cache loads only
+the rest (the page the checkpoint ends in, tails, private state). Pages the
+session already maps stay as they are.
+
+**A session given to another conversation copies nothing.** It keeps the old
+conversation's shared pages mapped past what the new one writes, as it keeps
+its own pages, and replaces them page by page as its writes reach them. If
+the old conversation returns to that session, its restore finds most pages in
+place.
+
+Rules:
+
+- Call `PrepareWrite` at the choke point where you call `Ensure`, with the
+  rows the write covers and the rows it keeps. A missing call lets a write
+  land in a page a checkpoint still reads.
+- Call `Restore` before a cache restore loads rows, with an empty plan when
+  there is nothing to map: it releases the pages the loads would overwrite.
+- After `PrepareWrite` or `Restore` on every region of the write or the
+  restore, call `SettleRemaps` once, before the device uses those rows. It
+  costs two atomic reads when no page was remapped and no copy, or alias of
+  one, is left to run or unmap.
+- All three unmap pages or wait for the device: call them on the thread that
+  runs the model, between its launches. Mapping never waits.
+- A released park address keeps its mapping until `PagePark::Sweep`, which
+  the cache calls before prefill steps and while idle
+  (`ComponentCacheResources::settle`).
+- A region shares pages when each page belongs to one segment (it has one
+  segment, or its segments start on a page), for an adapter that sets
+  `Capabilities::shared_restore`. A payload is shared only when it lies
+  within one page. Everything else is copied or borrowed as before.
+
+The state ledger counts a shared page once: as mapped while any session maps
+it, else as cache memory while a checkpoint holds it. A session's account is
+charged for every page it maps, shared or not.
+
+Pages are shared where the cache may hold device pages
+(`StateLedger::LendingEnabled()`: demand-mapped regions and a GPU heap that
+covers host memory). Elsewhere the park does not exist and rows are copied or
+borrowed as before.
+
+Measured on gfx1151 in November 2026 (`hipMemMap`, `hipMemSetAccess` and
+`hipMemUnmap` on 2 MiB pages; evidence in
+[state-memory-shared-pages](state-memory-shared-pages.md)):
+
+| | Cost |
+| --- | --- |
+| Map a page a second time | 2.1-2.6 us idle, 18-21 us beside running kernels; never waits |
+| Make a mapped range accessible (mandatory) | 2.9 us per page, one call per range |
+| Unmap a range, idle | 1.2 us per page in one call |
+| Unmap, one call per page, beside running kernels | 1.3-2.3 s per page |
+| Read through a second mapping | same bandwidth as the first |
+
+The cost is per page handle, not per byte, and threads do not help (two to
+eight threads mapped no faster than one).
+
+## Remapped addresses
+
+`hipMemUnmap` followed by `hipMemMap` with another page returns at once, but
+the device keeps the translation it cached for an address it has used.
+Kernels, runtime copies and copy-engine copies through that address go on
+reading and writing the **old** page, with no error, until the device has
+been idle for a moment. Measured on gfx1151 in November 2026
+(ROCm 10.1, Linux 7.3.3, `amdgpu` with the MES scheduler; probes and logs in
+[state-memory-shared-pages](state-memory-shared-pages.md)):
+
+| After the remap | Addresses that reach the new page |
+| --- | --- |
+| Used at once | 15% (44 of 300 batches) |
+| Device idle 100 us first | 300 of 300; 3,000 of 3,000 at 150 us |
+| Copy engine, device idle 200 us first | 400 of 400 (28 of 30 at 100 us) |
+| Another thread runs kernels back to back | still the old page after 200 ms |
+
+A second unmap, an access change, `hipDeviceSynchronize`, a busy kernel, or
+freeing and reserving the address change nothing. An idle moment between the
+last use and the unmap works as well as one after the remap.
+
+The cause is the kernel driver. Where the GPU sees all of its memory, as on
+Strix Halo, `amdgpu` updates compute page tables with the CPU and, before
+Linux commit `566ed98e48be` (7.4-rc3), invalidates no TLB after an unmap. So
+the idle moment helps only while no other process uses the GPU. Freeing or
+allocating a 4 MiB block goes through the driver and flushes the process's
+translations, quiet or beside a busy process. An address that never had a
+mapping can be mapped and used at once. The measurements are in
+[Another process keeps the GPU busy](state-memory-shared-pages.md#another-process-keeps-the-gpu-busy).
+
+So an address that loses a mapping is **dirty** until its translations are
+flushed, and memory mapped at a dirty address needs the **remap barrier**
+(`mem::RemapBarrier::Settle`, `src/mem/remap_barrier.hpp`) before the device
+uses it: wait for the device's work, then flush the translations
+(`mem::FlushTranslations`, `src/core/hip/remap_barrier_device.hpp`: it frees
+the 4 MiB block it allocated last time and allocates the next). The flush
+needs no idle time before it, so the barrier keeps none; without a flush
+installed (the CPU tests) it keeps the device idle for 400 us instead. Every
+address unmapped before the barrier began is clean afterwards.
+
+When the flush fails three times, 1 ms apart, the barrier fails: nothing it
+covers becomes clean, and the next barrier tries again. What needed it fails
+too and leaves nothing the device could use:
+
+- `Region::Ensure` gives back the pages it mapped at dirty addresses and the
+  recycled pages it could not clear.
+- `Region::SettleRemaps` runs none of the queued copies and clears. They wait
+  for the next barrier that succeeds, since other regions' threads queue
+  some of them. A region that unmaps pages waits for a barrier that is
+  running their copies and clears, then drops what is still queued.
+- Creating a region, mapping pass scratch and growing the expert stream
+  store fail; a cache capture fails without evicting anything. At teardown
+  the expert stream store keeps its address ranges reserved.
+
+The model's write or restore then fails its request, and the scheduler drops
+that session's state.
+
+- Regions, the park and the cache's lendable range stamp each address once
+  its unmap has returned (`RemapBarrier::Stamp`; a barrier that began before
+  may have flushed before the page tables changed) and ask
+  `RemapBarrier::Clean` before mapping there again. A clean address costs
+  nothing.
+- `Region::Ensure` runs the barrier itself when it maps a dirty address (a
+  session that was trimmed and grows again). The page pool's thread never
+  maps a dirty address: it leaves it to the writer.
+- `PrepareWrite` and `Restore` remap many pages in many regions. They leave
+  the barrier, and the copies and clears that must follow it, to one
+  `Region::SettleRemaps` call per write or restore.
+- The park uses an address again only once it is clean, so a parked page is
+  readable as soon as it is parked.
+- Pass scratch (`ScratchArena::MapTransient`) and a region created where
+  another gave its address range back run the barrier themselves. Releasing
+  the old page does not help: without the barrier, 50 of 50 writes
+  through the address reached the page the driver had already freed.
+- Threads that submit device work on their own (transfer streams, the copy
+  engine, the page pool's clears) bracket it with `RemapBarrier::Enter` and
+  `Leave`. A barrier waits for open brackets and holds new ones back, for at
+  most 25 ms. Device work it cannot see (another model's thread in the same
+  process) is detected only while it still runs at the barrier's second wait
+  for the device; `event=remap_barrier` at shutdown counts the barriers that
+  gave up as `unquiet`, and those that failed on their flush as `unflushed`.
+- The hold starts before the unmaps (`RemapBarrier::Hold`): an unmap waits
+  for device work in flight, and a disk write's copies beside a request that
+  replaced one page per buffer stalled that request for 290 ms.
+
+As of November 2026, a barrier takes about 0.16 ms on gfx1151 with every
+decoder paused, most of it the flush
+([measured](state-memory-shared-pages.md#another-process-keeps-the-gpu-busy)).
+One runs per restore that maps or drops pages, per write that replaces shared
+pages (the first pass of a request that takes over a session, then once per
+page the session crosses), per wide prefill pass and per `Ensure` over dirty
+addresses. The rotation run of the evidence page, with the idle time alone,
+ran 29 in 12 requests, 11.7 ms in all.
+
+> **Warning:** check a remapped address with a kernel. A `hipMemcpy` read
+> can disagree with what kernels see through the same address.
 
 ## Shared session state
 
@@ -161,7 +370,8 @@ The scheduler drives it:
    conversation), then drops idle sessions' live frontiers, cheapest to lose
    first (cold admission's order) and never the one the request continues.
    Dropping takes the slot through cold reassignment, which copies rows that
-   RAM checkpoints still borrow before they are unmapped. A session without a
+   RAM checkpoints still borrow before they are unmapped; pages a checkpoint
+   shares stay with it and are not copied. A session without a
    live frontier may still lend rows past its need, so only busy sessions and
    those with a frontier lose tails without reassignment. Unmapping waits for
    the device, so this runs on the scheduler thread between work units.
@@ -255,11 +465,11 @@ segments each.
 
 ## Users
 
-| Model | State in regions | Choke points |
-| --- | --- | --- |
-| Qwen3.8 Flash-Next | Trunk and MTP K/V, one region per buffer | `Executor::EnsureKv`: forward, batch, MTP, snapshot and cache restore |
-| Qwen 27B | Attention K/V planes, one region per session | `QwenGpuArena::EnsureKvRows`: decode, batch, prefill chunk, verification commit, snapshot and cache restore |
-| DeepSeek V4 Flash | Compressed attention, mirror and indexer rows, and the indexer score scratch, charged to the session's account | `rocm_graph_reserve_compressed_rows` and `rocm_graph_reserve_indexer_scores` grow them in place, before every write and restore |
+| Model | Declared state | State in regions | Choke points |
+| --- | --- | --- | --- |
+| Qwen3.8 Flash-Next | `Executor::DeclareSessionState`: every buffer of a session | Trunk and MTP K/V and pooled indexer keys, one region per buffer; checkpoints share their pages | `Executor::EnsureKv` and `UnshareKv`: forward, batch, MTP, snapshot and cache restore |
+| Qwen 27B | `QwenGpuArena::DeclareState`: the attention K/V | Attention K/V planes, one region per session | `QwenGpuArena::EnsureKvRows`: decode, batch, prefill chunk, verification commit, snapshot and cache restore |
+| DeepSeek V4 Flash | `rocm_graph_declare_state`: the demand-mapped rows | Compressed attention, mirror and indexer rows, and the indexer score scratch, charged to the session's account | `rocm_graph_reserve_compressed_rows` and `rocm_graph_reserve_indexer_scores` grow them in place, before every write and restore |
 
 DeepSeek V4 Flash no longer uses its managed-memory KV policy where state is
 demand-mapped: at the default 1M context, regions decode as fast as managed

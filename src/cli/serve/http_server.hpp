@@ -22,6 +22,11 @@
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 
+struct GufoHttpServer;
+struct GufoHttpRequestView;
+struct GufoHttpResponder;
+struct GufoLoadingResponder;
+
 namespace gufo::server {
 
 class VideoJobService;
@@ -31,6 +36,9 @@ class ImageService;
 class EmbeddingService;
 struct DecisionService;
 class WebSocket;
+
+/// Whether a comma-separated header value lists the lowercase token.
+bool HasToken(std::string_view value, std::string_view token);
 
 struct HttpRequest {
   std::string method;  // "GET" / "POST" / ...
@@ -108,6 +116,15 @@ struct HttpServerOptions {
   /// `api_key`. Re-read when the file changes.
   std::filesystem::path api_key_file;
   std::chrono::milliseconds sse_heartbeat_interval{std::chrono::seconds(15)};
+  /// Reuse HTTP/1.1 connections for sequential requests. The CLI enables it;
+  /// embedders that assume one request per socket keep the old behavior.
+  bool keep_alive{false};
+  /// A reused connection waiting for its next request holds a worker slot for
+  /// at most this long.
+  std::chrono::milliseconds keep_alive_idle_timeout{std::chrono::seconds(5)};
+  /// Bound the requests one connection may serve, so a pooled client rotates
+  /// sockets and idle clients cannot pin a worker indefinitely.
+  std::size_t max_requests_per_connection{100};
   /// Called once, on the listener or a request thread, when the text backend or
   /// the embedding service reports a lost device. Health, readiness and
   /// generation answer 503 `device_lost` from then on; the hook decides how the
@@ -152,8 +169,6 @@ public:
   [[nodiscard]] int port() const noexcept { return port_; }
 
 private:
-  struct ConnectionWorker;
-
   HttpResponse handle_request(const HttpRequest& req);
   /// Authenticates `req` and applies its key's access and model limits,
   /// recording the key on the request. Returns the refusal, if any.
@@ -163,8 +178,8 @@ private:
   /// that service is not configured.
   [[nodiscard]] std::string route_model_id(const HttpRequest& req) const;
   bool device_lost();
-  void handle_connection(int client_fd, std::atomic<bool>& response_sent);
-  void reap_workers();
+  void dispatch_request(const GufoHttpRequestView& view,
+                        GufoHttpResponder* responder);
   void register_routes();
 
   std::string host_;
@@ -178,11 +193,10 @@ private:
   std::shared_ptr<DecisionService> decisions_;
   HttpServerOptions options_;
   ApiKeyAuthority api_keys_;
-  int listen_fd_ = -1;
+  std::function<HttpResponse()> metrics_;
+  GufoHttpServer* server_ = nullptr;
   std::atomic<bool> stopped_{false};
   std::atomic<bool> device_lost_reported_{false};
-  std::mutex workers_mutex_;
-  std::vector<std::unique_ptr<ConnectionWorker>> workers_;
   std::vector<std::pair<std::pair<std::string, std::string>, Handler>> routes_;
 };
 
@@ -210,7 +224,9 @@ public:
   LoadingResponder& operator=(LoadingResponder&&) = delete;
 
   /// True while the responder owns the listen socket.
-  [[nodiscard]] bool listening() const noexcept { return listen_fd_ >= 0; }
+  [[nodiscard]] bool listening() const noexcept {
+    return listening_.load(std::memory_order_acquire);
+  }
 
   /// Stops answering and releases the port. Returns within one poll interval
   /// plus the bounded waits for a request that is still arriving and for the
@@ -222,15 +238,8 @@ public:
   void SetProgress(double progress, std::string_view message);
 
 private:
-  void serve();
-  [[nodiscard]] std::string Reply() const;
-
-  int listen_fd_ = -1;
-  std::atomic<bool> stopped_{false};
-  mutable std::mutex progress_mutex_;
-  double progress_ = 0.0;
-  std::string message_ = "Loading model";
-  std::thread thread_;
+  GufoLoadingResponder* responder_ = nullptr;
+  std::atomic<bool> listening_{false};
 };
 
 /// Scheduled requests are recorded by the scheduler when they finish. Other
@@ -245,10 +254,8 @@ inline void RecordServerMetrics(const TextGenerationBackend::Result& result) {
           ? result.prefill_tokens
           : result.prompt_tokens -
                 std::min(result.prompt_tokens, result.cached_prompt_tokens);
-  detail::TotalPromptTokens().fetch_add(prompt_tokens,
-                                        std::memory_order_relaxed);
-  detail::TotalGenTokens().fetch_add(result.completion_tokens,
-                                     std::memory_order_relaxed);
+  Metrics().prompt_tokens.Add(prompt_tokens);
+  Metrics().gen_tokens.Add(result.completion_tokens);
   RecordRequestMetrics(result);
 }
 

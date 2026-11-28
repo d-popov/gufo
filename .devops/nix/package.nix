@@ -8,6 +8,7 @@
   makeWrapper,
   icu,
   curl,
+  # Only for revisions before the Rust PNG encoder (the CI timing baseline).
   libpng,
   libjpeg,
   libwebp,
@@ -28,6 +29,10 @@
   # The IRON toolchain (.devops/nix/iron): compiles the in-tree NPU designs
   # (src/core/npu/kernels) into share/gufo/npu. Null builds without them.
   iron ? null,
+  # The Loom runtime (.devops/nix/hrx/loom-runtime.nix) of the loom extension,
+  # found through pkg-config. Null builds it from source, which the sandbox
+  # cannot download.
+  loomRuntime ? null,
   releaseVersion ? null,
   extensionsFromLock ? false,
   extensions ? [ ],
@@ -62,6 +67,13 @@ let
   # The CI timing baseline builds an older revision with this definition;
   # before the Rust audio decoder, EmbeddingGemma 2 linked libsndfile and soxr.
   hasRustAudio = builtins.pathExists (sourceRoot + "/src/core/audio_decode/Cargo.toml");
+  # Before the Rust JPEG decoder, every build linked libjpeg-turbo.
+  hasRustJpeg = builtins.pathExists (sourceRoot + "/src/core/jpeg_decode/Cargo.toml");
+  # Until its fixtures were committed, the JPEG decoder test wrote its cases
+  # and checked them with libjpeg-turbo.
+  hasJpegReference = builtins.pathExists (sourceRoot + "/tests/core/jpeg_reference.cpp");
+  # Before the Rust PNG encoder, the image service and Qwen-Image linked libpng.
+  hasRustPng = builtins.pathExists (sourceRoot + "/src/core/png/Cargo.toml");
   # A store path has no Git metadata. A flake input or fetcher result still
   # names its commit (`dirtyRev` ends in "-dirty") or at least the hash of its
   # tree; a plain path names nothing.
@@ -166,8 +178,6 @@ stdenv.mkDerivation ({
   buildInputs = [
     icu
     curl
-    libpng
-    libjpeg
     libwebp
     libopus
     openssl
@@ -179,13 +189,16 @@ stdenv.mkDerivation ({
     rocmPackages.rocprim
     rocmPackages.rocwmma
     rocmPackages.rocblas
-  ] ++ lib.optionals (!hasRustAudio) [
+  ]
+  ++ lib.optional ((checked && hasJpegReference) || !hasRustJpeg) libjpeg
+  ++ lib.optional (!hasRustPng) libpng
+  ++ lib.optionals (!hasRustAudio) [
     libsndfile
     soxr
   ] ++ lib.optionals (xrt != null) [
     xrt
     libuuid
-  ];
+  ] ++ lib.optional (loomRuntime != null) loomRuntime;
 
   cmakeFlags = [
     "-DCMAKE_BUILD_TYPE=RelWithDebInfo"

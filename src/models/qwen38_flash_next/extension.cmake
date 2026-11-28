@@ -24,6 +24,16 @@ if(TARGET gufo_qwen38_flash_next)
     ${GUFO_EXTENSION_BUILD_ROOT}
   )
 endif()
+# Extensions that list qwen38_flash_next in `depends` link these: the host
+# library (config, weights, probes) and, in HIP builds, the runtime.
+# Dependents should include only the experimental public headers under
+# include/gufo/ext/families/qwen/models/flash_next/ (SURFACE, from
+# gufo_ext_runtime). TODO: export a narrower include set than
+# ${PROJECT_SOURCE_DIR}. An export is an ALIAS of the implementation target,
+# whose PUBLIC root the in-tree tests and kernels rely on, so narrowing needs
+# a separate interface target; until then dependents also see private Gufo
+# headers through these exports.
+gufo_extension_export(TARGET gufo_qwen38_flash_next NAME qwen38_flash_next)
 
 add_library(gufo_qwen38_flash_next_reference STATIC EXCLUDE_FROM_ALL
   ${GUFO_EXTENSION_BUILD_ROOT}/cpu_ops.cpp
@@ -48,13 +58,11 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_MMQ_DIR}/qfn_mmq.hip.cpp
     ${QFN_MMQ_DIR}/mmid.hip.cpp
     ${QFN_MMQ_DIR}/mmvq.hip.cpp
-    ${QFN_MMQ_DIR}/moe_wave64.hip.cpp
+    ${QFN_MMQ_DIR}/moe_wave32.hip.cpp
     ${QFN_MMQ_DIR}/quantize.hip.cpp)
 
   add_library(gufo_qwen38_flash_next_mmq STATIC ${QFN_MMQ_SOURCES})
   set_source_files_properties(${QFN_MMQ_SOURCES} PROPERTIES LANGUAGE HIP)
-  set_source_files_properties(${QFN_MMQ_DIR}/moe_wave64.hip.cpp
-    PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   set_target_properties(gufo_qwen38_flash_next_mmq PROPERTIES
     HIP_STANDARD 17
     HIP_STANDARD_REQUIRED ON
@@ -75,6 +83,8 @@ gufo_extension_target(
     kernels/rocm/device_model.cpp
     kernels/rocm/executor.cpp
     kernels/rocm/batch.cpp
+    kernels/rocm/stages.cpp
+    weight_source.cpp
     engine.cpp
     runner.cpp
     drivers.cpp
@@ -82,8 +92,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_qwen38_flash_next
     gufo_cache_hip
-    gufo_qwen_vision
-    gufo_qwen_draft_vocab
+    gufo::qwen_family
     gufo_qwen38_flash_next_mmq
     gufo_compare
     hip::host
@@ -117,3 +126,4 @@ if(TARGET gufo_qwen38_flash_next_hip)
     ${GUFO_EXTENSION_BUILD_ROOT}
   )
 endif()
+gufo_extension_export(TARGET gufo_qwen38_flash_next_hip NAME qwen38_flash_next_hip)

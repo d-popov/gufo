@@ -4,6 +4,17 @@ The runners start isolated local servers and check real HTTP responses. Manual
 suites use production binaries and local weights. Devlab CI downloads only its
 selected models from pinned revisions.
 
+## Loom package smoke check
+
+`family_smoke.py loom` serves a Loom package with its GGUF downloaded
+separately and checks one greedy answer and one required tool call (host
+sampling from the package's logits). Devlab runs it on Linux and Windows for
+`loom-qwen3.5-2b` when `src/models/loom` changes; it has no timing arms.
+
+```sh
+python3 tests/functional/family_smoke.py loom --binary build/release/gufo   --model <loom-fun/unsloth-Qwen3.5-2B-loom snapshot>   --checkpoint <unsloth/Qwen3.5-2B-GGUF snapshot>
+```
+
 ## Embedding, ASR, TTS and image service checks
 
 `model_services.py` starts an isolated loopback production server, checks readiness
@@ -322,7 +333,9 @@ Selections from separate paths are combined:
 
 | Changes | Automatic model coverage |
 | --- | --- |
-| Shared LLM behavior, cache, sampling or Qwen framing/vision | Every LLM: Flash-Next Q4/MTP, Qwen27 Q4/DFlash2, DeepSeek V4/DSpark |
+| Shared LLM behavior, cache, sampling | Every LLM: Flash-Next Q4/MTP, Qwen27 Q4/DFlash2, DeepSeek V4/DSpark |
+| Shared Qwen chat template or vision | Flash-Next Q4/MTP and Qwen27 Q4/DFlash2; DeepSeek V4 renders its own template, and hosted `openai_chat_test` covers the shared JSON-fallback tool parser |
+| Shared Qwen tokenizer or control tokens | Flash-Next Q4/MTP, Qwen27 Q4/DFlash2, the Qwen-Image representative and every TTS model |
 | Private Qwen27, Flash-Next or DeepSeek implementation | That model |
 | Embedding, ASR or TTS code | Every model in the category, NPU variants included |
 | Image generation code | Qwen-Image-2.1-Turbo smoke; both image models in the full tier |
@@ -487,7 +500,12 @@ models or their speed observations. Each LLM's `phases.py` arms exercise startup
 short, long and follow-up requests; `service_phases.py` measures bounded service
 histories. Both alternate main/candidate servers for two paired repeats,
 with GPU cool-down. Every request and phase retains all measurements; a slowdown
-requires both >5% and >10 ms in every repeat. A phase that is slower in only
+requires both >5% and >10 ms in every repeat. A gated phase that is slower in
+both repeats gets two more balanced pairs (one main-first, one candidate-first),
+up to six, until it clears or holds in all of them: Devlab arms stall at random
+(DeepSeek's prefill drops to a fraction of its rate in about a third of
+requests), and one stalled candidate arm per pair must not fail an unrelated PR.
+Only phases the plan gates earn confirmation pairs. A phase that is slower in only
 some repeats is inconclusive; one that is faster in some repeats and never
 slower counts as unchanged. Different output/work counters mark
 relevant comparisons incomparable and keep the status incomplete. The plan selects timing gates from production
@@ -722,6 +740,12 @@ writes, so the budget must hold what the suite publishes before the restart:
 about 6 GiB of 130–300 MB checkpoints on Flash-Next, but 15 GiB of 256–676 MB
 checkpoints on Qwen27. A model whose checkpoints are that large sets
 `cache_disk_bytes` in its `devlab.json` entry; Qwen27 uses 24 GiB.
+A model that can't switch thinking off (Inkling 2 Mini: its lowest effort still
+thinks) sets `thinking_off_reasons` in its entry; the run passes
+`--thinking-off-reasons`. Suites then bound a thinking-off request's thought
+with a reasoning budget, give replies that must finish room for it, accept a
+thought where they asserted none, and replay it where they check reuse of the
+generated frontier (`thinking.py`).
 Flash-Next allocates that staging as pinned host memory at startup, beyond its
 RAM budget, although its default 1 MiB transfer buffer suffices. The runner
 keeps 1 GiB so results stay comparable with retained runs and other models.

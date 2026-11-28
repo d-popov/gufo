@@ -54,6 +54,7 @@ struct State final : TextRunnerState {
 class Runner : public TextModelRunner {
 public:
   mutable FakeAdapter* adapter{};
+  mutable cache::ResourceLedger* ledger{};
   mutable std::size_t captures{};
   std::function<void()> on_bind;
   // Installed as the resources' release_host when set (#932).
@@ -120,6 +121,7 @@ public:
                                    window_rows, ring_rows, private_state)
                              : std::make_unique<FakeAdapter>(rows_per_chunk);
     adapter = owned.get();
+    this->ledger = &ledger;
     auto resources = server::testing::MakeFakeCacheResources(
         ledger, std::move(owned),
         {.private_blocks = private_blocks,
@@ -1139,6 +1141,242 @@ void RestoreFromBusyBorrowedSource() {
              cache::ResourceCategory::kBackingAssigned)] == 0);
   assert(runner->adapter->RecurrentHash(restored.slot) == hash);
 }
+// A restore makes session pages; at the host's free floor the state pool
+// sheds checkpoints for them. The shed must not evict the checkpoint being
+// restored, which frees nothing while the restore pins it, nor may the
+// restore be thrown away afterwards (#1432).
+void SessionShedKeepsTheRestoringCheckpoint() {
+  struct ShedAdapter final : FakeAdapter {
+    using FakeAdapter::FakeAdapter;
+    std::function<bool()> shed;
+    bool armed{};
+    std::optional<bool> shed_result;
+    cache::Completion CopyRowsIn(cache::Slot& slot, cache::ComponentId id,
+                                 cache::Rows first, cache::Rows end,
+                                 std::span<const std::byte> bytes,
+                                 cache::Stream& stream) override {
+      if (armed && shed) {
+        armed = false;
+        shed_result = shed();
+      }
+      return FakeAdapter::CopyRowsIn(slot, id, first, end, bytes, stream);
+    }
+  };
+  struct ShedRunner final : Runner {
+    mutable ShedAdapter* shedding{};
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger, std::size_t) const override {
+      auto owned = std::make_unique<ShedAdapter>(rows_per_chunk);
+      adapter = shedding = owned.get();
+      auto resources = server::testing::MakeFakeCacheResources(
+          ledger, std::move(owned), {.captures = &captures});
+      resources->set_shed = [this](std::function<bool()> shed) {
+        shedding->shed = std::move(shed);
+      };
+      return resources;
+    }
+  };
+  auto runner = std::make_shared<ShedRunner>();
+  ComponentTextCache cache(runner, 2, 1 << 22, {});
+  std::vector<TextRunnerToken> prompt(40);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  auto source = cache.Acquire(prompt, {}, {}, true, 0, true);
+  auto& state = dynamic_cast<State&>(source->state());
+  runner->adapter->Append(state.slot, prompt, prompt);
+  const auto hash = runner->adapter->RecurrentHash(state.slot);
+  assert(source->TryReserveSnapshot(source->CaptureBytes(), prompt.size(),
+                                    false, SnapshotPurpose::kContinuation, {}));
+  assert(source->PublishSnapshot(prompt, source->Capture(), false));
+  assert(runner->shedding->shed);
+  runner->shedding->armed = true;
+  auto peer = cache.Acquire(prompt, {}, {}, true, 0, true);
+  // The only checkpoint was being restored: nothing to shed.
+  assert(runner->shedding->shed_result == false);
+  assert(peer->cached_tokens() == prompt.size());
+  auto& restored = dynamic_cast<State&>(peer->state());
+  assert(runner->adapter->RecurrentHash(restored.slot) == hash);
+  peer->Invalidate();
+  // The restore is over, so the checkpoint is evictable again, and kept
+  // until then.
+  assert(runner->shedding->shed());
+}
+// A provider that shares row storage instead of copying it: a checkpoint's
+// rows take no pool backing and no borrow, stay valid when their slot moves
+// on, and a restore takes them in place without a load.
+void SharedRowsNeedNoBackingAndRestoreInPlace() {
+  struct SharingAdapter final : FakeAdapter {
+    using FakeAdapter::FakeAdapter;
+    std::size_t taken_rows{}, loaded_rows{};
+    cache::Capabilities GetCapabilities() const override {
+      auto capabilities = FakeAdapter::GetCapabilities();
+      capabilities.shared_restore = true;
+      return capabilities;
+    }
+    std::vector<cache::RestoredRows> BeginSharedRestore(
+        cache::Slot& slot, std::span<const cache::ComponentPosition> positions,
+        std::span<const cache::RestoreSource> sources) override {
+      BeginRestore(slot, positions);
+      std::vector<cache::RestoredRows> taken;
+      cache::testing::FakeStream stream;
+      for (const auto& source : sources) {
+        // "Mapping" the storage: the rows are in place when this returns.
+        auto load =
+            FakeAdapter::CopyRowsIn(slot, source.component, source.first,
+                                    source.end, source.bytes, stream);
+        assert(load.Wait() == cache::TransferResult::kSucceeded);
+        if (!taken.empty() && taken.back().component == source.component &&
+            taken.back().end == source.first)
+          taken.back().end = source.end;
+        else
+          taken.push_back({source.component, source.first, source.end});
+        taken_rows += source.end - source.first;
+      }
+      return taken;
+    }
+    cache::Completion CopyRowsIn(cache::Slot& slot, cache::ComponentId id,
+                                 cache::Rows first, cache::Rows end,
+                                 std::span<const std::byte> bytes,
+                                 cache::Stream& stream) override {
+      loaded_rows += end - first;
+      return FakeAdapter::CopyRowsIn(slot, id, first, end, bytes, stream);
+    }
+  };
+  struct SharingRunner final : Runner {
+    mutable SharingAdapter* sharing{};
+    // Shared storage, by address, as the park is for device pages.
+    std::shared_ptr<std::vector<std::shared_ptr<std::vector<std::byte>>>>
+        storage{std::make_shared<
+            std::vector<std::shared_ptr<std::vector<std::byte>>>>()};
+    mutable std::size_t observed_copies{};
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger, std::size_t) const override {
+      auto owned = std::make_unique<SharingAdapter>(rows_per_chunk);
+      adapter = sharing = owned.get();
+      auto resources = server::testing::MakeFakeCacheResources(
+          ledger, std::move(owned), {.captures = &captures});
+      resources->share = [&ledger, storage = storage](
+                             const cache::PayloadRequest& request,
+                             std::span<const std::byte> view)
+          -> std::optional<cache::Payload> {
+        auto rows =
+            std::make_shared<std::vector<std::byte>>(view.begin(), view.end());
+        storage->push_back(rows);
+        return cache::Payload::Committed(
+            ledger.ReserveShared(request.bytes).Convert(),
+            std::shared_ptr<const void>(rows, rows->data()));
+      };
+      resources->device_only = [storage = storage](const void* address) {
+        return std::ranges::any_of(*storage, [&](const auto& rows) {
+          return address == rows->data();
+        });
+      };
+      const auto copy = resources->copy_observed_rows;
+      resources->copy_observed_rows =
+          [this, copy](auto source, auto destination, cache::Stream& stream) {
+            ++observed_copies;
+            return copy(source, destination, stream);
+          };
+      return resources;
+    }
+  };
+  auto runner = std::make_shared<SharingRunner>();
+  ComponentTextCache cache(runner, 2, 1 << 22, {});
+  std::vector<TextRunnerToken> prompt(40);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  auto source = cache.Acquire(prompt, {}, {}, true, 0, true);
+  auto& state = dynamic_cast<State&>(source->state());
+  runner->adapter->Append(state.slot, prompt, prompt);
+  const auto hash = runner->adapter->RecurrentHash(state.slot);
+  assert(source->TryReserveSnapshot(source->CaptureBytes(), prompt.size(),
+                                    false, SnapshotPurpose::kContinuation, {}));
+  std::shared_ptr<const ContinuationSnapshot> snapshot = source->Capture();
+  assert(source->PublishSnapshot(prompt, snapshot, false));
+  // Two row components of 40 four-byte rows: all shared, none borrowed, and
+  // charged to the budget like copies.
+  auto metrics = source->Metrics();
+  assert(metrics.shared_payload_bytes == 320);
+  assert(metrics.borrowed_capacity_bytes == 320);
+  const auto assigned =
+      static_cast<unsigned>(cache::ResourceCategory::kBackingAssigned);
+  const auto chunks =
+      static_cast<unsigned>(cache::ResourceCategory::kBackingMaterialized);
+  assert(metrics.ledger.bytes[assigned] == 0);
+  assert(metrics.ledger.bytes[chunks] == 320);
+  // The slot moves on at once: nothing to preserve, the checkpoint intact.
+  const std::array<cache::Token, 1> next{999};
+  runner->adapter->Append(state.slot, next, next);
+  assert(source->Metrics().spill.foreground_bytes == 0);
+  // A second session restores it: every chunk is taken in place.
+  auto peer = cache.Acquire(prompt, {}, {}, true, 0, true);
+  assert(peer->cached_tokens() == prompt.size());
+  auto& restored = dynamic_cast<State&>(peer->state());
+  assert(runner->adapter->RecurrentHash(restored.slot) == hash);
+  assert(runner->sharing->taken_rows == 80 &&
+         runner->sharing->loaded_rows == 0);
+  metrics = peer->Metrics();
+  assert(metrics.restored_bytes == 320 + 32 && metrics.remapped_bytes == 320);
+  // A checkpoint shorter than one chunk has no rows to take in place: its
+  // restore loads everything from the tails, and is still a restore.
+  {
+    auto short_runner = std::make_shared<SharingRunner>();
+    ComponentTextCache small(short_runner, 2, 1 << 22, {});
+    std::vector<TextRunnerToken> few(3);
+    std::iota(few.begin(), few.end(), 10);
+    auto first = small.Acquire(few, {}, {}, true, 0, true);
+    auto& first_state = dynamic_cast<State&>(first->state());
+    short_runner->adapter->Append(first_state.slot, few, few);
+    assert(first->TryReserveSnapshot(first->CaptureBytes(), few.size(), false,
+                                     SnapshotPurpose::kContinuation, {}));
+    std::shared_ptr<const ContinuationSnapshot> kept = first->Capture();
+    assert(first->PublishSnapshot(few, kept, false));
+    assert(first->Metrics().shared_payload_bytes == 0);
+    auto second = small.Acquire(few, {}, {}, true, 0, true);
+    assert(second->cached_tokens() == few.size());
+    assert(short_runner->sharing->taken_rows == 0);
+  }
+  // The disk writer reads shared rows through a stream, never the address:
+  // a device page has no host view. A restart restores what it wrote.
+  const TemporaryDirectory temp("gufo-component-shared-disk-test");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 30,
+                                        .min_checkpoint_step_tokens = 1};
+  auto disk_runner = std::make_shared<SharingRunner>();
+  TextRunnerToken expected{};
+  {
+    TextRunnerPool pool(disk_runner, 1, disk);
+    auto first = pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true,
+                              prompt.size() - 4);
+    Prefill(first);
+    expected = Generate(first);
+    (void)first.Commit();
+  }
+  assert(disk_runner->observed_copies > 0);
+  TextRunnerPool restarted(disk_runner, 1, disk);
+  auto again = restarted.Acquire(prompt, sampling::SamplingConfig{}, {}, {},
+                                 true, prompt.size() - 4);
+  assert(again.cache_disk_hit() && again.cached_prompt_tokens() != 0);
+  Prefill(again);
+  assert(Generate(again) == expected);
+  again.Invalidate();
+}
+
+// An adapter that cannot take an in-pass checkpoint at a boundary says so by
+// throwing; that sizes nothing and fails no request (#1240).
+void UnsupportedInPassBoundaryIsNotAnError() {
+  auto runner = std::make_shared<Runner>();
+  ComponentTextCache cache(runner, 1, 1 << 22, {});
+  std::vector<TextRunnerToken> prompt(40);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+  auto& state = dynamic_cast<State&>(lease->state());
+  runner->adapter->Append(state.slot, prompt, prompt);
+  // The session is already at 40 tokens: no checkpoint inside a pass there.
+  assert(!lease->CaptureBytes(std::size_t{40}));
+  assert(!lease->CaptureBytes(std::size_t{12}));
+  assert(lease->CaptureBytes(std::size_t{44}));
+  assert(dynamic_cast<State&>(lease->state()).slot.IsValid());
+}
+
 void ColdAssignmentPrefersPreservedSlot() {
   auto runner = std::make_shared<Runner>();
   runner->defer_idle = true;
@@ -2095,6 +2333,108 @@ void IdleFrontierSetupRefusalKeepsTheCompletedLiveExecution() {
              dynamic_cast<State&>(next->state()).slot) == expected);
   next->Invalidate();
 }
+// A full ledger at the end of a turn costs the session its live record, not
+// the reply: Commit returns, and the next turn restores from a checkpoint.
+void FullLedgerLeavesTheFrontierUnindexed() {
+  auto runner = std::make_shared<Runner>();
+  ComponentTextCache cache(runner, 1, 1 << 22, {});
+  const std::vector<TextRunnerToken> prompt{1, 2, 3};
+  const std::vector<TextRunnerToken> frontier{1, 2, 3, 4};
+  auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+  auto& state = dynamic_cast<State&>(lease->state());
+  runner->adapter->Append(state.slot, frontier, frontier);
+  // Nothing is retained, so the reclaim finds nothing to free.
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  std::ostringstream output;
+  auto* previous_sink = std::clog.rdbuf(output.rdbuf());
+  runner->ledger->FailAfter(cache::LedgerStep::kReserve, 0);
+  (void)lease->Commit({}, {}, frontier);
+  runner->ledger->ClearFaults();
+  // Acquire waits for the idle frontier worker, which may log too.
+  auto next = cache.Acquire(frontier, {}, {}, true, 0, true);
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  assert(output.str().find("event=live_frontier_refused reason=allocation "
+                           "tokens=4") != std::string::npos);
+  assert(next->cached_tokens() == frontier.size());
+  assert(next->restored_snapshot_bytes() != 0);
+  next->Invalidate();
+}
+// When the reclaim frees a record, the insert is retried and the frontier
+// stays live. The injected fault is one-shot, so this checks the retry, not
+// how many bytes the reclaim freed.
+void FullLedgerReclaimsForTheLiveFrontier() {
+  auto runner = std::make_shared<Runner>();
+  ComponentTextCache cache(runner, 1, 1 << 22, {});
+  const std::vector<TextRunnerToken> prompt{1, 2, 3};
+  const std::vector<TextRunnerToken> frontier{1, 2, 3, 4};
+  auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+  auto& state = dynamic_cast<State&>(lease->state());
+  runner->adapter->Append(state.slot, prompt, prompt);
+  assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(), false,
+                                   SnapshotPurpose::kContinuation, {}));
+  assert(lease->PublishSnapshot(prompt, lease->Capture(), false));
+  const auto tail = std::span(frontier).subspan(prompt.size());
+  runner->adapter->Append(state.slot, tail, tail);
+  const auto expected = runner->adapter->RecurrentHash(state.slot);
+  runner->ledger->FailAfter(cache::LedgerStep::kReserve, 0);
+  (void)lease->Commit({}, {}, frontier);
+  runner->ledger->ClearFaults();
+  auto next = cache.Acquire(frontier, {}, {}, true, 0, true);
+  assert(next->cached_tokens() == frontier.size());
+  assert(next->restored_snapshot_bytes() == 0);
+  assert(runner->adapter->RecurrentHash(
+             dynamic_cast<State&>(next->state()).slot) == expected);
+  next->Invalidate();
+}
+// A capture larger than the RAM budget goes to disk only. A full ledger when
+// it is published refuses the disk write, not the reply. In this fake the
+// frontier's tokens cost as many bytes as its rows, so the live record and the
+// idle worker's frontier write are refused too, and the next turn prefills.
+void FullLedgerRefusesTheDiskWriteNotTheReply() {
+  const TemporaryDirectory temp("gufo-full-ledger-persist");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 20,
+                                        .min_checkpoint_step_tokens = 1};
+  auto runner = std::make_shared<Runner>();
+  runner->private_blocks = 2;
+  runner->rows_per_chunk = 4096;
+  constexpr std::size_t kRam = 448 << 10;
+  ComponentTextCache cache(runner, 1, kRam, disk);
+  std::vector<TextRunnerToken> prompt(65536);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  auto frontier = prompt;
+  frontier.push_back(7);
+  auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+  auto& state = dynamic_cast<State&>(lease->state());
+  runner->adapter->Append(state.slot, prompt, prompt);
+  const auto bytes = lease->CaptureBytes();
+  assert(bytes > kRam);
+  assert(lease->TryReserveSnapshot(bytes, prompt.size(), false,
+                                   SnapshotPurpose::kContinuation, prompt));
+  auto snapshot = lease->Capture();
+  assert(snapshot);
+  const auto tail = std::span(frontier).subspan(prompt.size());
+  runner->adapter->Append(state.slot, tail, tail);
+  const auto previous_level = Logger::Level();
+  Logger::SetLevel(LogLevel::kInfo);
+  std::ostringstream output;
+  auto* previous_sink = std::clog.rdbuf(output.rdbuf());
+  runner->ledger->FailAfter(cache::LedgerStep::kReserve, 0);
+  (void)lease->Commit(prompt, std::move(snapshot), frontier);
+  runner->ledger->ClearFaults();
+  auto next = cache.Acquire(frontier, {}, {}, true, 0, true);
+  std::clog.rdbuf(previous_sink);
+  Logger::SetLevel(previous_level);
+  const auto log = output.str();
+  assert(log.find("event=persistence_refused reason=allocation "
+                  "tokens=65536") != std::string::npos);
+  assert(log.find("event=live_frontier_refused reason=allocation "
+                  "tokens=65537") != std::string::npos);
+  assert(next->cached_tokens() == 0);
+  next->Invalidate();
+}
 void GeneratedFrontierSurvivesReassignmentAndRestart() {
   for (const bool disk_on : {false, true}) {
     const TemporaryDirectory temp("gufo-generated-frontier");
@@ -2776,6 +3116,88 @@ void UnpersistedOverRamCaptureIsRefused() {
   }
   assert(ManagedBytes(directory) == 0);
   std::filesystem::remove_all(directory);
+}
+void DiskMetadataAllowanceRetiresOlderConversations() {
+  // Over the allowance, each publication retires older disk checkpoints
+  // instead of filling the ledger, and never itself (#1329).
+  const TemporaryDirectory temp("gufo-component-metadata-allowance-test");
+  const std::filesystem::path directory = temp.path();
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 20,
+                                        .min_checkpoint_step_tokens = 1};
+  const std::vector<TextRunnerToken> first{10, 11, 12, 13, 14, 15, 16, 17, 18};
+  auto second = first;
+  second.front() = 999;
+  const auto logged = [](const auto& run) {
+    const auto previous_level = Logger::Level();
+    Logger::SetLevel(LogLevel::kInfo);
+    std::ostringstream output;
+    auto* previous_sink = std::clog.rdbuf(output.rdbuf());
+    run();
+    std::clog.rdbuf(previous_sink);
+    Logger::SetLevel(previous_level);
+    return output.str();
+  };
+  const auto published = logged([&] {
+    const ComponentTextCache::DiskMetadataTesting allowance(1);
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 22, disk);
+    for (const auto& prompt : {first, second}) {
+      auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+      auto& state = dynamic_cast<State&>(lease->state());
+      runner->adapter->Append(state.slot, prompt, prompt);
+      assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(),
+                                       false, SnapshotPurpose::kContinuation,
+                                       prompt));
+      auto snapshot = lease->Capture();
+      assert(snapshot);
+      (void)lease->Commit(prompt, std::move(snapshot), prompt);
+      lease.reset();
+    }
+  });
+  assert(published.find("disk_metadata_allowance_bytes=1 ") !=
+         std::string::npos);
+  assert(published.find("event=disk_entry_evicted reason=metadata tokens=9") !=
+         std::string::npos);
+  assert(published.find("event=capture_refused") == std::string::npos);
+  {
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1, disk);
+    auto retained = pool.Acquire(second);
+    assert(retained.cache_disk_hit());
+    retained.Invalidate();
+    auto evicted = pool.Acquire(first);
+    assert(!evicted.cache_hit());
+    evicted.Invalidate();
+  }
+  // Recovered checkpoints that are pinned stay over the allowance and warn.
+  const auto pinned = logged([&] {
+    std::vector<cache::DiskReadPin> pins;
+    const ComponentTextCache::DiskMetadataTesting allowance(
+        1, [&](cache::DiskStore& store) {
+          for (const auto& entry : store.Entries())
+            pins.push_back(store.Pin(entry.Manifest().checkpoint));
+        });
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 22, disk);
+    assert(pins.size() == 1 && pins.front());
+    pins.clear();
+  });
+  assert(pinned.find("event=disk_evicted reason=metadata") ==
+         std::string::npos);
+  assert(pinned.find("event=disk_over_metadata_allowance metadata_bytes=") !=
+         std::string::npos);
+  assert(pinned.find(" allowance_bytes=1") != std::string::npos);
+  // Unpinned, recovered checkpoints over the allowance retire at startup.
+  const auto recovered = logged([&] {
+    const ComponentTextCache::DiskMetadataTesting allowance(1);
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 22, disk);
+  });
+  assert(recovered.find("event=disk_evicted reason=metadata entries=1 "
+                        "metadata_bytes=0 allowance_bytes=1") !=
+         std::string::npos);
+  assert(ManagedBytes(directory) == 0);
 }
 void LoweredDiskBudgetEvictsOldestAtStartup() {
   const TemporaryDirectory temp("gufo-component-lowered-budget-test");
@@ -4216,6 +4638,31 @@ void RetokenizedAnswerContinuesTheLiveFrontier() {
     assert(!cache.AlignToLiveFrontier(edited, stable, 4096, false));
   }
   {
+    // After a restart the frontier is durable only, and its tokens live only
+    // in the index tree: alignment rebuilds them for one callback and must
+    // keep its own copy of the selection (#1329).
+    const TemporaryDirectory temp("gufo-durable-frontier");
+    const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                          .capacity_bytes = 1 << 20,
+                                          .min_checkpoint_step_tokens = 2048};
+    const Tokens frontier{1, 2, 20, 21, 50};
+    {
+      ComponentTextCache cache(runner, 1, 1 << 22, disk);
+      commit(cache, frontier, 2);
+      auto peer = cache.Acquire(Tokens{90, 91}, {}, {}, true, 0, true);
+      peer->Invalidate();
+    }
+    ComponentTextCache cache(runner, 1, 1 << 22, disk);
+    Tokens prompt{1, 2, 22, 50, 6};
+    std::size_t stable = 0;
+    assert(cache.AlignToLiveFrontier(prompt, stable, 4096, false));
+    assert((prompt == Tokens{1, 2, 20, 21, 50, 6}));
+    auto resumed = cache.Acquire(prompt, {}, {}, true, 0, true);
+    assert(resumed->restored_from_disk());
+    assert(resumed->cached_tokens() == frontier.size());
+    resumed->Invalidate();
+  }
+  {
     // An unchanged retry after the interrupted turn's continuation: the
     // prompt's own tokens begin the newer frontier. Rewriting it to the
     // interrupted frontier's tokens would change the identical request's
@@ -5010,6 +5457,9 @@ int main() {
   OptionalFrontiersLeaveTheNextPromptACompleteCapture();
   PromptCaptureReclaimsUnusedGeneratedStateFirst();
   IdleFrontierSetupRefusalKeepsTheCompletedLiveExecution();
+  FullLedgerLeavesTheFrontierUnindexed();
+  FullLedgerReclaimsForTheLiveFrontier();
+  FullLedgerRefusesTheDiskWriteNotTheReply();
   IdleFrontierCaptureReturnsBeforeCopyAndAdmissionWaits();
   GeneratedFrontierSurvivesReassignmentAndRestart();
   FullChatCheckpointRestoresWithoutSuffixPrefill();
@@ -5045,11 +5495,14 @@ int main() {
   ColdAssignmentKeepsOneDuplicateDeepFrontier();
   FailedRestoreResetsOnce();
   RestoreFromBusyBorrowedSource();
+  SessionShedKeepsTheRestoringCheckpoint();
   ImageAfterCachedTextPrefixCaptures();
   ColdAssignmentPrefersPreservedSlot();
   ColdAssignmentKeepsLiveFrontiers();
   ColdSideRequestsKeepPreservedDeepFrontier();
   ReuseAndBranches();
+  SharedRowsNeedNoBackingAndRestoreInPlace();
+  UnsupportedInPassBoundaryIsNotAnError();
   EditBoundariesSurviveActualBackingPressure();
   ReusedConversationOutlivesOneUseRequests();
   RestartAndCorruption();
@@ -5058,6 +5511,7 @@ int main() {
   BackingPressureKeepsSharedPrefix(true);
   FragmentedBackingKeepsCompletePrompt();
   DiskBudgetEvictsAnUnpinnedConversation();
+  DiskMetadataAllowanceRetiresOlderConversations();
   LoweredDiskBudgetEvictsOldestAtStartup();
   UnpersistedRequestStaysOffDisk();
   UnpersistedOverRamCaptureIsRefused();
