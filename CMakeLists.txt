@@ -410,6 +410,7 @@ add_library(gufo_core STATIC
   src/platform/crypto/sha256.cpp
   src/formats/gguf/cpp/gguf_reader.cpp
   src/formats/gguf/cpp/gguf_identity.cpp
+  src/formats/gguf/cpp/gguf_template_scan.cpp
   src/runtime/constraint/json_constraint.cpp
   src/runtime/constraint/json_schema_lexeme.cpp
   src/runtime/constraint/json_schema_regex.cpp
@@ -1695,6 +1696,12 @@ endfunction()
   add_test(NAME gguf_identity_test COMMAND gguf_identity_test)
   set_tests_properties(gguf_identity_test PROPERTIES LABELS "cpu;core;gguf")
   endif()
+
+  add_executable(gguf_template_scan_test tests/formats/gguf/gguf_template_scan_test.cpp)
+  target_link_libraries(gguf_template_scan_test PRIVATE gufo_core)
+
+  add_test(NAME gguf_template_scan_test COMMAND gguf_template_scan_test)
+  set_tests_properties(gguf_template_scan_test PROPERTIES LABELS "cpu;core;gguf")
 
   if (TARGET gufo_minimax_h3)
   add_executable(minimax_h3_runtime_test

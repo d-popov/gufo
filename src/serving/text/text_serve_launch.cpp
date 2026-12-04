@@ -13,6 +13,8 @@
 #include <utility>
 
 #include "gufo/ext/registry.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_template_scan.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/logging/trace.hpp"
 #include "src/serving/api/api_routes.hpp"
@@ -285,8 +287,29 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
       },
       config.vision_model_path, config.cache_ram, config.enable_yarn,
       session_classes,
-      [&](const ext::TextProvider& provider, const core::GgufReader*,
+      [&](const ext::TextProvider& provider, const core::GgufReader* reader,
           ext::TextRunnerOptions* options, std::string* error) {
+        if (reader != nullptr) {
+          if (const auto chat_template =
+                  reader->GetMetadataString("tokenizer.chat_template")) {
+            const auto scan = core::ScanChatTemplate(*chat_template);
+            for (const auto& finding : scan.findings) {
+              Logger::Warn(
+                  "template",
+                  std::string("event=template_finding severity=") +
+                      (finding.severity == core::TemplateSeverity::kBlock
+                           ? "block "
+                           : "warn ") +
+                      core::DescribeTemplateFinding(finding));
+            }
+            if (scan.Blocked()) {
+              *error =
+                  "the chat template in the model file looks malicious "
+                  "(see the template_finding log lines); refusing to load it";
+              return false;
+            }
+          }
+        }
         try {
           options->provider_options = SelectProviderOptions(
               context.registry(), context.provider_options().command,

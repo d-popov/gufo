@@ -1491,6 +1491,23 @@ Use appropriate HTTP status codes:
 Generation stops at the request budget or context capacity and reports a
 length finish reason when either limit is reached.
 
+## Chat template scan
+
+`gufo serve llm` scans the GGUF's `tokenizer.chat_template` before loading a
+model (`src/formats/gguf/cpp/gguf_template_scan.cpp`). Gufo never runs the
+Jinja: each family renders its prompt natively and pins or hashes the template.
+Other engines that open the same file do run it, and the text can carry
+instructions, so the scan looks for what no honest template needs:
+
+| Severity | Rules |
+| --- | --- |
+| Refuses the load | Jinja sandbox escapes (`__dunder__` names, the `attr` filter, `lipsum`, `getattr`, `eval` and similar names outside strings), `import`, `include`, `extends` and `from` statements, `range()` over millions, bidirectional-control, Unicode tag and NUL characters, `curl ... \| sh`, reverse-shell idioms, a URL as the destination of "send", "upload" or "post", templates over 8 MiB |
+| Logs `template_finding severity=warn` | Zero-width characters, invalid UTF-8, other URLs, shell commands, "ignore previous instructions" and similar phrases, covert wording, HTML markup, 200-character encoded runs, templates over 1 MiB |
+
+Every finding is logged with its rule, byte offset and an escaped excerpt. The
+scan is a heuristic: a clean result does not prove a template safe. The stock
+Qwen3.8 Flash-Next and Inkling 2 Mini templates produce no refusal.
+
 ## llama-swap
 
 [llama-swap](https://github.com/mostlygeek/llama-swap) can launch Gufo on
