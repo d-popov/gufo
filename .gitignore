@@ -130,3 +130,6 @@ tests/quality/compsec.json
 
 # Pyodide runtime for the chat's Python tool: tools/monitor/fetch-pyodide.py downloads it
 /tools/monitor/static/pyodide/
+
+# Cargo home (registry cache) created in the repo by builds that set CARGO_HOME here
+/.cargo/
