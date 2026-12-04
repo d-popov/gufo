@@ -412,12 +412,19 @@ def _decode_rate(samples) -> float | None:
 
 
 def _prefill_rate(samples) -> float:
-    if len(samples) < 2 or samples[-1][2] <= samples[-2][2]:
-        return 0.0  # prefill finished or not started
+    """Prompt tokens per second before the first generated token. Gufo counts a prefill
+    chunk when it completes, seconds apart on a long prompt, so most polls see no change.
+    The rate therefore runs from the first sample at which the count moved to the last one
+    and holds between chunks; it is 0 before anything is processed and once generating."""
+    moved = [i for i in range(1, len(samples)) if samples[i][2] > samples[i - 1][2]]
+    if not moved or (samples[-1][1] > 0 and moved[-1] != len(samples) - 1):
+        return 0.0  # prefill not started or finished
     reading = [s for s in samples if s[1] == 0]  # before the first generated token
-    first = reading[0] if reading else samples[-2]
-    last = samples[-1]
-    return max(0, last[2] - first[2]) / (last[0] - first[0])
+    # One chunk so far: measure from the task's first sample. Several: from the first chunk
+    # to the last, which spans whole chunks rather than the poll interval around one.
+    first = samples[moved[0]] if len(moved) > 1 else (reading[0] if reading else samples[moved[0] - 1])
+    last = samples[moved[-1]]
+    return (last[2] - first[2]) / (last[0] - first[0])
 
 
 def _decoded(slot: dict) -> int:
