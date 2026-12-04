@@ -1,5 +1,8 @@
 # Handoff: gufo-monitor web UI and chat (session of 2026-10-28 to 2026-10-31)
 
+Current model/profile configuration and template-editor backlog:
+[model serving implementation plan](model-serving-plan.md).
+
 Code: `tools/monitor/` (`gufo-monitor.py`, stdlib-only Python 3.10+, and `static/*`), README in the same folder.
 Tests: `tests/tools/monitor_test.py` (run `cd tests/tools && python3 -m unittest monitor_test`, 71 tests) and Node
 tests `node tests/tools/{projects,markdown,talk,chatstore,chatsync,tools,webtools,pybox,monitor_auth,monitor_icons}_test.js`.
