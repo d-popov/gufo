@@ -858,12 +858,12 @@ private:
           use_mtp_ ? draft : std::string_view{}, use_mtp_, context,
           max_draft_tokens_, model_->DecodeConcurrency(),
           models::qwen4exp::RopePositionPolicy(model_->config().rope_scaling),
-          artifact_scheme_, draft_scheme_,
-          dflash2 ? draft : std::string_view{}, draft_scheme_);
+          artifact_scheme_, draft_scheme_, dflash2 ? draft : std::string_view{},
+          draft_scheme_);
     }
-    return Qwen4expProcessIdentity(
-        model_.get(), context, use_mtp_, max_draft_tokens_,
-        model_->DecodeConcurrency());
+    return Qwen4expProcessIdentity(model_.get(), context, use_mtp_,
+                                   max_draft_tokens_,
+                                   model_->DecodeConcurrency());
   }
 
   /// Tokens one prefill step takes from `offset`. A step the pass capacity

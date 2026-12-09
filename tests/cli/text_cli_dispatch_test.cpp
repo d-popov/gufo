@@ -408,7 +408,7 @@ bool CheckSpeculativeDefaults(std::string_view command,
             "16"}},
           {&model,
            {"--speculative", "mtp", "--mtp-model", "x", "--draft-tokens", "1"}},
-  };
+      };
   for (const auto& [selected, flags] : ignored) {
     if (Run(command, *selected, flags) != 42) {
       return Fail(command, "must ignore deprecated draft flags");
@@ -738,17 +738,17 @@ public:
       const CancellationCheck& cancelled, bool stream, bool /*ignore_eos*/,
       std::string_view client, const std::vector<std::string>& stops,
       bool progress, bool cache_prompt, std::string_view model,
-      bool cache_persist) override {
+      bool cache_persist, bool cache_capture) override {
     // The fixture's raw completion has no end-of-sequence token.
     return TextGenerationBackend::start_complete(
         prompt, limit, config, cancelled, stream, false, client, stops,
-        progress, cache_prompt, model, cache_persist);
+        progress, cache_prompt, model, cache_persist, cache_capture);
   }
   Result complete(std::string_view prompt, std::size_t limit,
                   const gufo::sampling::SamplingConfig& config,
                   const CancellationCheck&, const TokenCallback& on_token,
                   std::string_view, const std::vector<std::string>&, bool,
-                  std::string_view, bool) override {
+                  std::string_view, bool, bool) override {
     raw_prompts.emplace_back(prompt);
     raw_limits.push_back(limit);
     max_tokens = limit;

@@ -587,6 +587,7 @@ struct ChatRequest {
   /// Served model that runs this request; empty selects the first one.
   std::string model;
   bool cache_persist{true};
+  bool cache_capture{true};
   bool return_progress{false};
   std::vector<std::string> stop_sequences;
   std::shared_ptr<const sampling::JsonConstraint> response_format;

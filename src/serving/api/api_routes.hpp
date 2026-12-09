@@ -180,7 +180,8 @@ private:
   /// that service is not configured.
   [[nodiscard]] std::string route_model_id(const HttpRequest& req) const;
   /// Builds both the dispatched and slot-free liveness replies. The transport
-  /// can call this when the connection budget is spent and authentication is off.
+  /// can call this when the connection budget is spent and authentication is
+  /// off.
   HttpResponse health_answer();
   bool device_lost();
   void dispatch_request(const GufoHttpRequestView& view,
