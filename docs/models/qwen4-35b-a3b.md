@@ -42,6 +42,12 @@ predictor. It needs no extra file and is still faster than plain generation.
 To accept images, add `--mmproj <path>` with the image projector path that
 `gufo model install` printed.
 
+The native context is 1,048,576 tokens. At smaller limits, use
+[`--session-class`](../cli.md#text-models) to serve different context sizes
+from one loaded copy of the weights. For example, replace `--context` and
+`--sessions` with `--session-class qwen4-35b-a3b=1x196608` and
+`--session-class qwen4-35b-a3b-sub=2x131072`.
+
 ## Thinking
 
 Thinking is on by default. Requests choose how much the model thinks with

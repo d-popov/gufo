@@ -91,8 +91,9 @@ available memory.
 
 #### Session classes
 
-Qwen3.8-Flash-Next and the Qwen 27B can serve several model names from one loaded
-copy of the weights, each backed by its own group of sessions:
+Qwen3.8 Flash-Next, Qwen3.8 27B and Qwen4 35B-A3B can serve several model
+names from one loaded copy of the weights, each backed by its own group of
+sessions:
 
 ```bash
 gufo serve llm --model models/flash-next.gguf \

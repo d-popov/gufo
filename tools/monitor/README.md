@@ -302,6 +302,7 @@ Scripts send the admin token as `X-Admin-Token: <token>` or
 | `--secure-cookie` | | always mark the sign-in cookies `Secure` |
 | `--keys-file FILE` | none | the server's `--api-key-file`; enables the API keys section |
 | `--admin-token-file FILE` | `$XDG_CONFIG_HOME/gufo-monitor/admin-token` | admin token, the only way into the monitor: browser sign-in, scripts, keys and accounts; created if missing |
+| `--management-config FILE` | off | enable local model downloads and serving-profile controls for the admin |
 | `--billing-config FILE` | none | enable the credits portal ([Credits portal](#credits-portal)); needs `--keys-file` |
 | `--env-file FILE` | `.env` next to the script if present, else `$XDG_CONFIG_HOME/gufo-monitor/.env` | settings such as `GUFO_PUBLIC_URL` ([Public URL](#public-url-env)); a missing default file is fine |
 | `--stats-file FILE` | `$XDG_CONFIG_HOME/gufo-monitor/stats.sqlite` | hourly sums for the last 24 h / 7 days tile; created (mode 0600) if missing |
@@ -322,6 +323,42 @@ Restart=on-failure
 [Install]
 WantedBy=default.target
 ```
+
+## Models and serving
+
+Pass `--management-config /path/to/management.json` and open the monitor directly
+at `http://127.0.0.1:8099`. Sign in as admin and choose **Models**. Management
+requests through the public host or a forwarding proxy are rejected.
+
+```json
+{
+  "gufo_command": ["/usr/local/bin/gufo"],
+  "profiles": [
+    {"id": "qwen4", "label": "Qwen4", "unit": "gufo-qwen4.service"},
+    {"id": "inkling", "label": "Inkling", "unit": "gufo-inkling.service"}
+  ]
+}
+```
+
+`gufo_command` is a trusted local argument vector beginning with an absolute
+executable path. It can be a container command prefix. The monitor appends
+`model list --json` or `model install ID`; it does not accept a repository URL,
+shell command, launch argument, or unit name from the browser. The catalog
+shows Gufo's model store, not other tools' caches. Set `GUFO_MODELS_DIR` on
+the command's environment to choose where Gufo stores downloads. A model
+installed from the catalog is available to profiles but is not started
+automatically.
+
+Profiles are existing systemd user services owned by the account running the
+monitor. Configure them to use the same inference endpoint (`--gufo`) and to
+open their own model with the desired session classes and API keys. Starting a
+different profile first stops any running profile in this list. It never stops
+an external server. After systemd starts a profile, the **Serving** section
+reports actual readiness and context limits from Gufo, separately from the
+service state.
+
+Downloads run in the background. You can follow their output or cancel a
+download from the job list. Job history is kept until the monitor restarts.
 
 ## Where the numbers come from
 

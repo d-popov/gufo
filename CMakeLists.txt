@@ -1698,6 +1698,11 @@ endfunction()
   set_tests_properties(monitor_test PROPERTIES
     LABELS "cpu;tools;server" TIMEOUT 300)
 
+  add_test(NAME management_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/management_test.py)
+  set_tests_properties(management_test PROPERTIES LABELS "cpu;tools;server")
+
   add_test(NAME serving_bench_null_usage_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/serving_bench_null_usage_test.py)

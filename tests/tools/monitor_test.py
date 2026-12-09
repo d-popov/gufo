@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 import socket
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -383,6 +384,79 @@ class MonitorHttpTest(unittest.TestCase):
         for method in ("GET", "POST"):  # the old token login page is gone
             response, _ = self.request(method, "/login")
             self.assertIn(response.status, (401, 404), method)
+
+    def test_management_is_local_admin_only_and_installs_catalog_models(self):
+        manager_module = gm.management_module()
+        endpoint = "/api/admin/management"
+        headers = {"X-Admin-Token": ADMIN_TOKEN, "Content-Type": "application/json"}
+        catalog = {
+            "id": "test-q4", "description": "Small test catalog entry",
+            "status": "available", "downloadable": True, "extensionStatus": "built-in",
+            "defaultBytes": 123,
+        }
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            installed = root / "installed"
+            command = (
+                "import json, sys; from pathlib import Path\n"
+                "path, model, _, operation, arg = sys.argv[1:]\n"
+                "if operation == 'list' and arg == '--json':\n"
+                "    model = json.loads(model)\n"
+                "    if Path(path).exists(): model['status'] = 'installed'\n"
+                "    print(json.dumps({'models': [model]}))\n"
+                "elif operation == 'install' and arg == 'test-q4':\n"
+                "    Path(path).write_text(arg)\n"
+                "    print('Installed test-q4')\n"
+                "else: sys.exit(2)\n"
+            )
+            config = root / "management.json"
+            config.write_text(json.dumps({
+                "gufo_command": [sys.executable, "-c", command, str(installed), json.dumps(catalog)],
+                "profiles": [],
+            }))
+            self.assertEqual(self.request("GET", endpoint, headers)[0].status, 404)
+            manager = manager_module.Management(config)
+            with mock.patch.object(self.server, "management", manager):
+                payload = json.dumps({"action": "install", "target": "test-q4"})
+                self.assertEqual(self.request("GET", endpoint)[0].status, 401)
+                self.assertEqual(self.request("POST", endpoint, body=payload)[0].status, 401)
+                for proxy in ({"CF-Connecting-IP": "198.51.100.1"},
+                              {"X-Forwarded-Host": "portal.example"},
+                              {"Host": "portal.example"}):
+                    self.assertEqual(self.request("POST", endpoint, headers | proxy, payload)[0].status, 404)
+                self.assertEqual(self.request("POST", endpoint, headers | {
+                    "Origin": "http://another.example"}, payload)[0].status, 403)
+                self.assertFalse(installed.exists())
+                page, html = self.request("GET", "/management", headers)
+                self.assertEqual(page.status, 200)
+                self.assertTrue(has_script(html, "management.js"))
+                _, data = self.request("GET", "/api/admin/session", headers)
+                self.assertEqual(json.loads(data), {"admin": True, "management": True})
+                response, body = self.request("GET", endpoint, headers)
+                self.assertEqual(response.status, 200)
+                state = json.loads(body)
+                self.assertEqual([(m["id"], m["status"]) for m in state["models"]],
+                                 [("test-q4", "available")])
+                self.assertEqual([(m["id"], m["context_length"], m["sessions"])
+                                  for m in state["active_models"]],
+                                 [("fn", 262144, 1), ("fn-sub", 65536, 1)])
+                response, _ = self.request("POST", endpoint, headers, json.dumps({
+                    "action": "install", "target": "random/repository"}))
+                self.assertEqual(response.status, 404)
+                response, data = self.request("POST", endpoint, headers, payload)
+                self.assertEqual(response.status, 202)
+                job_id = json.loads(data)["id"]
+                deadline = time.monotonic() + 4
+                while True:
+                    response, data = self.request("GET", endpoint, headers)
+                    self.assertEqual(response.status, 200)
+                    state = json.loads(data)
+                    job = next(j for j in state["jobs"] if j["id"] == job_id)
+                    if job["state"] not in ("queued", "running") or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(job["state"], "succeeded", job)
+                self.assertEqual(installed.read_text(), "test-q4")
 
     def test_voice_settings_page_is_the_admins_and_has_no_network_beyond_the_monitor(self):
         response, _ = self.request("GET", "/voice")

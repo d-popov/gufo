@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>AI Inference – Models</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/header.css">
+  <link rel="stylesheet" href="/static/management.css">
+  <script src="/static/icons.js" defer></script>
+  <script src="/static/header.js" defer></script>
+  <script src="/static/management.js" defer></script>
+</head>
+<body>
+  <header id="site-header" class="site-header"></header>
+  <main class="management">
+    <h1>Models</h1>
+    <p>Manage local Gufo services and download models from the Gufo catalog.</p>
+    <p id="management-notice" class="notice" role="status">Checking local admin access…</p>
+    <p id="management-signin" hidden><a href="/?admin">Admin sign-in</a></p>
+    <div id="management-content" hidden>
+      <p id="action-status" role="status"></p>
+      <p id="action-error" class="form-error" role="alert"></p>
+      <section aria-labelledby="serving-heading">
+        <h2 id="serving-heading">Serving</h2>
+        <p>Server status: <strong id="server-state"></strong></p>
+        <h3 id="loaded-heading">Loaded models</h3>
+        <p id="loaded-empty" class="muted">No models currently reported by the server.</p>
+        <div id="loaded-table" class="table-wrap" role="region" aria-labelledby="loaded-heading" tabindex="0" hidden>
+          <table class="data" aria-labelledby="loaded-heading">
+            <thead><tr><th scope="col">Model ID</th><th scope="col" class="num">Context (tokens)</th><th scope="col" class="num">Sessions</th></tr></thead>
+            <tbody id="loaded-rows"></tbody>
+          </table>
+        </div>
+        <h3 id="profiles-heading">Configured service profiles</h3>
+        <p id="profiles-empty" class="muted">No local service profiles are configured.</p>
+        <div id="profiles-table" class="table-wrap" role="region" aria-labelledby="profiles-heading" tabindex="0" hidden>
+          <table class="data" aria-labelledby="profiles-heading">
+            <thead><tr><th scope="col">Profile</th><th scope="col">Service state</th><th scope="col">Actions</th></tr></thead>
+            <tbody id="profiles-rows"></tbody>
+          </table>
+        </div>
+      </section>
+      <section aria-labelledby="jobs-heading">
+        <h2 id="jobs-heading">Jobs</h2>
+        <p id="jobs-empty" class="muted">No management jobs yet.</p>
+        <div id="jobs-table" class="table-wrap" role="region" aria-labelledby="jobs-heading" tabindex="0" hidden>
+          <table class="data" aria-labelledby="jobs-heading">
+            <thead><tr><th scope="col">Job</th><th scope="col">Target</th><th scope="col">State</th><th scope="col">Log</th><th scope="col">Actions</th></tr></thead>
+            <tbody id="jobs-rows"></tbody>
+          </table>
+        </div>
+      </section>
+      <section aria-labelledby="catalog-heading">
+        <h2 id="catalog-heading">Gufo catalog</h2>
+        <p>Only pinned downloads from loaded Gufo extensions can be installed here. Installing or updating weights does not change the running server.</p>
+        <p id="catalog-error" class="form-error" role="status"></p>
+        <p id="catalog-empty" class="muted">No models found in the local catalog.</p>
+        <div id="catalog-table" class="table-wrap" role="region" aria-labelledby="catalog-heading" tabindex="0" hidden>
+          <table class="data" aria-labelledby="catalog-heading">
+            <thead><tr><th scope="col">Model ID</th><th scope="col">Description</th><th scope="col">Status</th><th scope="col">Extension</th><th scope="col" class="num">Default size</th><th scope="col">Actions</th></tr></thead>
+            <tbody id="catalog-rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

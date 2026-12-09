@@ -58,6 +58,8 @@ STATIC_FILES = {
     "app.css": (STATIC_DIR, _CSS),
     "admin.js": (STATIC_DIR, _JS),
     "admin.css": (STATIC_DIR, _CSS),
+    "management.js": (STATIC_DIR, _JS),
+    "management.css": (STATIC_DIR, _CSS),
     "header.js": (STATIC_DIR, _JS),
     "header.css": (STATIC_DIR, _CSS),
     "icons.js": (STATIC_DIR, _JS),
@@ -2222,7 +2224,8 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     def __init__(self, address, monitor: Monitor, admin: AdminAuth, secure_cookie: bool,
                  keys: KeyStore | None = None, billing=None, chat_key: str | None = None,
                  chat_model: str | None = None, chat_store: ChatStore | None = None,
-                 library=None, voice: VoiceServices | None = None, shares=None):
+                 library=None, voice: VoiceServices | None = None, shares=None,
+                 management=None):
         super().__init__(address, Handler)
         self.monitor = monitor
         self.admin = admin
@@ -2238,6 +2241,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.voice = voice
         # Opens the library's read routes and /mcp, nothing else; derived from the admin token.
         self.library_token = LIBRARY_TOKEN_PREFIX + admin.derive("library:read")
+        self.management = management  # Optional local model and service controls.
         self.runs = ChatRuns()
         self.chat_store = chat_store  # None: chats stay in each browser, the sync routes answer 404
         # Sign-in attempts (admin, portal login and signup), budgeted per kind and client.
@@ -2313,6 +2317,13 @@ def library_modules():
     import library
     import library_mcp
     return library, library_mcp
+
+
+def management_module():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import management
+    return management
 
 
 def library_completer(server: Server):
@@ -2519,7 +2530,55 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _admin_session(self):
         """What the pages show: the monitor link and the admin areas for "admin"."""
-        self._json(200, json.dumps({"admin": self._admin()}).encode())
+        admin = self._admin()
+        state = {"admin": admin}
+        if admin and self._management_local():
+            state["management"] = True
+        self._json(200, json.dumps(state).encode())
+
+    def _management_local(self) -> bool:
+        """Only direct loopback requests, not the public portal's reverse proxy."""
+        if self.server.management is None or not is_loopback(self.client_address[0]):
+            return False
+        if any(name.lower().startswith(("x-forwarded-", "cf-"))
+               or name.lower() in ("forwarded", "x-real-ip") for name in self.headers):
+            return False
+        port = self.server.server_port
+        return self.headers.get_all("Host") in ([f"127.0.0.1:{port}"],
+                                                [f"localhost:{port}"], [f"[::1]:{port}"])
+
+    def _management(self, page: bool = False):
+        if not self._management_local():
+            return self._error(404, "not_found")
+        if not self._admin():
+            return self._redirect("/?admin") if page else self._error(401, "unauthorized")
+        if page:
+            return self._file(STATIC_DIR / "management.html", "text/html; charset=utf-8")
+        manager = self.server.management
+        if self.command == "POST":
+            origin = self.headers.get("Origin")
+            if origin is not None and origin != "http://" + self.headers["Host"]:
+                return self._error(403, "origin not allowed")
+            body = self._read_json()
+            if body is None or body.keys() != {"action", "target"} or not all(
+                    isinstance(value, str) for value in body.values()):
+                return self._error(400, "expected action and target strings")
+            try:
+                job = manager.submit(body["action"], body["target"])
+            except management_module().ManagementError as error:
+                return self._error(error.status, error.message)
+            return self._json(202, json.dumps({"id": job}).encode())
+
+        result = manager.status()
+        monitor = self.server.monitor
+        with monitor.cond:
+            state = monitor.status["state"]
+            models = [
+                {**model, "sessions": monitor.props.get(model["id"], {}).get("total_slots")}
+                for model in monitor.models
+            ] if state == "ready" else []
+        result.update(server_state=state, active_models=models)
+        self._json(200, json.dumps(result).encode())
 
     def _portal(self, method: str):
         if self.server.portal is None:
@@ -3529,6 +3588,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/admin/management":
+            return self._management()
         if path == "/mcp":
             return self._mcp()
         if path.startswith("/api/library/"):
@@ -3565,6 +3626,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._portal("GET")
         if path == "/api/admin/session":
             return self._admin_session()
+        if path in ("/management", "/api/admin/management"):
+            return self._management(page=path == "/management")
         if path.startswith("/api/chat/runs/"):
             return self._run_route("GET")
         if path == "/api/chat/sync":
@@ -3757,6 +3820,9 @@ def parse_args(argv=None):
                         help="admin token, the only way into the monitor: browser sign-in, "
                              "scripts (X-Admin-Token or Authorization: Bearer), key and account "
                              "management; created (mode 0600) if missing")
+    parser.add_argument("--management-config", type=Path,
+                        help="enable direct-localhost admin controls for the configured Gufo "
+                             "catalog command and systemd user services")
     parser.add_argument("--billing-config", type=Path,
                         help="enable prepaid credits and the public portal (needs --keys-file)")
     parser.add_argument("--stats-file", type=Path,
@@ -3868,8 +3934,16 @@ def main(argv=None) -> int:
         return 2
     voice = (VoiceServices(args.asr_url, args.tts_url, args.tts_voice, set(args.asr_ignore_language))
              if args.asr_url else None)
+    manager = None
+    if args.management_config:
+        module = management_module()
+        try:
+            manager = module.Management(args.management_config)
+        except (OSError, ValueError, module.ManagementError) as error:
+            print(f"gufo-monitor: --management-config: {error}", file=sys.stderr)
+            return 2
     server = Server((args.bind, args.port), monitor, admin, args.secure_cookie, keys, service,
-                    chat_key, args.chat_model, chat_store, library, voice, shares)
+                    chat_key, args.chat_model, chat_store, library, voice, shares, manager)
     server.public_url = settings.get("GUFO_PUBLIC_URL")
     threads = [threading.Thread(target=monitor.run, args=(server.stop,), daemon=True,
                                 name="poll")]

@@ -1,7 +1,6 @@
 'use strict';
 
-// Page header shared by the portal page (/) and the monitor page (/monitor): the brand,
-// links to both pages, and the profile menu with the portal account (Sign in, Sign up,
+// Shared page header: the brand, navigation, and the profile menu with the portal account (Sign in, Sign up,
 // Sign out) and the admin entries. Signing in, as a user or as the admin, happens in the
 // portal page's sign-in card (tabs Sign in, Sign up and Admin; /?signin, /?signup and
 // /?admin pick one), which calls signInAdmin() with the admin token (POST
@@ -14,7 +13,7 @@
 window.GufoHeader = (() => {
   // The product name in the brand and the page titles.
   const SITE_NAME = 'AI Inference';
-  const PAGES = { portal: 'Portal', monitor: 'Monitor', chat: 'Chat', voice: 'Voice' };
+  const PAGES = { portal: 'Portal', monitor: 'Monitor', chat: 'Chat', voice: 'Voice', management: 'Models' };
 
   const $ = (id) => document.getElementById(id);
   const icon = (name) => window.GufoIcons.svg(name);
@@ -61,7 +60,8 @@ window.GufoHeader = (() => {
   }
 
   function build() {
-    const page = { '/monitor': 'monitor', '/chat': 'chat', '/voice': 'voice' }[window.location.pathname] ?? 'portal';
+    const page = { '/monitor': 'monitor', '/chat': 'chat', '/voice': 'voice',
+      '/management': 'management' }[window.location.pathname] ?? 'portal';
     document.title = `${SITE_NAME} – ${PAGES[page]}`;
     const link = (name, href, iconName) => {
       const node = el('a', { class: 'site-link', href }, icon(iconName), PAGES[name]);
@@ -74,6 +74,9 @@ window.GufoHeader = (() => {
     const chatLink = link('chat', '/chat', 'messages-square');
     chatLink.id = 'site-link-chat';
     chatLink.hidden = true;
+    const managementLink = link('management', '/management', 'layers');
+    managementLink.id = 'site-link-management';
+    managementLink.hidden = true;
     const button = el('button', {
       type: 'button', id: 'profile-button', class: 'avatar anon', 'aria-haspopup': 'menu',
       'aria-expanded': 'false', 'aria-controls': 'profile-menu', 'aria-label': 'Account menu' });
@@ -101,7 +104,7 @@ window.GufoHeader = (() => {
       el('div', { class: 'site-bar' },
         el('a', { class: 'brand', href: '/' }, icon('brand'), SITE_NAME),
         el('nav', { class: 'site-nav', 'aria-label': 'Pages' },
-          link('portal', '/', 'wallet'), chatLink, monitorLink),
+          link('portal', '/', 'wallet'), chatLink, monitorLink, managementLink),
         el('div', { class: 'profile' }, button, menu)));
   }
 
@@ -131,6 +134,7 @@ window.GufoHeader = (() => {
     $('menu-shares').hidden = !session.admin;
     $('menu-admin-signout').hidden = !session.admin;
     $('site-link-monitor').hidden = !session.admin;
+    $('site-link-management').hidden = !(session.admin && session.management === true);
     $('site-link-chat').hidden = !(session.admin ||
       (user && user.status === 'approved' && user.balance_micro > 0));
   }
@@ -189,11 +193,11 @@ window.GufoHeader = (() => {
     return null;
   }
 
-  // The monitor page is the admin's alone: signing out there leaves for the portal page.
+  // Signing out of an admin-only page returns to the portal.
   async function adminSignOut() {
     openMenu(false);
     await adminRequest('/api/admin/logout').catch(() => {});
-    if (window.location.pathname === '/monitor') {
+    if (['/monitor', '/management'].includes(window.location.pathname)) {
       window.location.assign('/');
       return;
     }

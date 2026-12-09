@@ -77,8 +77,9 @@ These server options work with every modality:
   first 8,192 generated tokens fit, and waits otherwise. `/props` reports the
   longest prompt as `max_prompt_tokens`.
 - `--session-class NAME=COUNTxCONTEXT` (server only, repeatable;
-  [Qwen3.8 Flash-Next](models/qwen3.8-flash-next.md) and
-  [Qwen3.8 27B](models/qwen3.8-27b.md)): serve several model names from one
+  [Qwen3.8 Flash-Next](models/qwen3.8-flash-next.md),
+  [Qwen3.8 27B](models/qwen3.8-27b.md) and
+  [Qwen4 35B-A3B](models/qwen4-35b-a3b.md)): serve several model names from one
   copy of the weights, each with its own session count and context. Replaces
   `--served-model-name`, `--context` and `--sessions`; see
   [session classes](internal/server.md#session-classes).
