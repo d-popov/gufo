@@ -245,7 +245,7 @@ void FailedAccessGivesBackPages() {
   access_fault = {.before = 0};
   assert(!region->Ensure(rows, &error));
   access_fault = {};
-  assert(error == "state page access failed");
+  assert(error.rfind("state page access failed", 0) == 0);
   assert(region->mapped_bytes() == kPageBytes &&
          region->backed_rows() == kRowsPerPage);
   assert(region->Ensure(rows, &error));

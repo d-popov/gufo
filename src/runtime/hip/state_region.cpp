@@ -639,12 +639,14 @@ bool Region::MapPages(std::size_t rows, std::string* error, bool ahead) {
   // them mapped.
   std::vector<bool> unready;
   std::size_t run_begin = 0, run_end = 0;
+  hipError_t access_error = hipSuccess;
   const auto flush = [&]() {
     if (run_end == run_begin)
       return true;
-    const bool ok = hipMemSetAccess(base_ + run_begin * kPageBytes,
-                                    (run_end - run_begin) * kPageBytes, &access,
-                                    1) == hipSuccess;
+    access_error = hipMemSetAccess(base_ + run_begin * kPageBytes,
+                                   (run_end - run_begin) * kPageBytes, &access,
+                                   1);
+    const bool ok = access_error == hipSuccess;
     for (std::size_t p = run_begin; ok && p < run_end; ++p)
       unready[p] = !unsettled.empty() && unsettled[p];
     run_begin = run_end = 0;
@@ -662,7 +664,14 @@ bool Region::MapPages(std::size_t rows, std::string* error, bool ahead) {
         RemapBarrier::Release();
       (void)hipGetLastError();
     }
-    SetError(error, message);
+    if (error) {
+      *error = message;
+      if (access_error != hipSuccess) {
+        // The device's own reason: why the access change was refused.
+        *error += ": ";
+        *error += hipGetErrorString(access_error);
+      }
+    }
     return false;
   };
   std::vector<std::size_t> recycled;
