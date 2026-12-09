@@ -12,7 +12,6 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `prof/` | rocprofv3 capture, stage summaries, and ISA inspection |
 | `serving/` | HTTP serving benchmarks |
 | `monitor/` | Web monitor for a running `gufo serve llm`, with optional API key management ([README](monitor/README.md)) |
-| `ds4/` | DeepSeek-specific validation and experiments |
 | `expert_stream/` | Offline replay of the experimental expert store's routing traces |
 | `qwen27b/` | Qwen27B/DFlash2 kernels, reference checks, and vision validation |
 | `qwen-flash/` | Flash-Next projection and MoE microbenchmarks |

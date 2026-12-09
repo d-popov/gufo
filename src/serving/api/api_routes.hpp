@@ -49,9 +49,9 @@ struct HttpRequest {
   std::vector<std::pair<std::string, std::string>> headers;
   TextGenerationBackend::CancellationCheck is_cancelled;
   std::string request_id{};
-  /// Transport-derived peer address, never read from client headers; the
-  /// matched `--api-key-file` entry's name replaces it, so scheduling limits
-  /// and logs count each named key as one client.
+  /// The socket peer, or the client a loopback proxy names in
+  /// X-Forwarded-For. A matched named API key replaces it for scheduling
+  /// limits and logs.
   std::string client_id{"anonymous"};
   /// The key that authorized this request; null when authentication is off.
   std::shared_ptr<const ApiKey> api_key{};
@@ -179,6 +179,9 @@ private:
   /// The served model of the service `req`'s route dispatches to, or "" when
   /// that service is not configured.
   [[nodiscard]] std::string route_model_id(const HttpRequest& req) const;
+  /// Builds both the dispatched and slot-free liveness replies. The transport
+  /// can call this when the connection budget is spent and authentication is off.
+  HttpResponse health_answer();
   bool device_lost();
   void dispatch_request(const GufoHttpRequestView& view,
                         GufoHttpResponder* responder);

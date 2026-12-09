@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -75,6 +76,8 @@ struct Prompt {
   /// SHA-256 covers decoded pixels, grid placement, preprocessing version,
   /// and the model-specific encoder identity. Tokens remain a separate key.
   std::vector<std::uint8_t> cache_identity;
+  /// The encoder identity `cache_identity` starts with.
+  std::string encoder_identity;
   PreprocessUsage preprocess;
   /// Null for text-only prompts.
   std::shared_ptr<EncodeUsage> encode_usage;
@@ -97,6 +100,15 @@ struct Prompt {
     const tokenization::ChatTemplateOptions& options,
     std::string_view encoder_identity, std::uint32_t max_context,
     ImageCache* image_cache = nullptr);
+/// `prompt` for `tokens`, another tokenization of its text that keeps its
+/// first `common` tokens and continues with its tokens from `seam` on at
+/// `aligned_seam` (#1539): images after the seam move, images inside
+/// `[common, seam)` move in order to the image-pad runs `tokens` holds there,
+/// and the cache identity follows them. Empty when an image straddles `common`
+/// or `seam`, or its pads are not found.
+[[nodiscard]] std::optional<Prompt> Realign(
+    const Prompt& prompt, std::span<const tokenization::TokenId> tokens,
+    std::size_t common, std::size_t seam, std::size_t aligned_seam);
 
 }  // namespace gufo::models::qwen::vision
 #endif

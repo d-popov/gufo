@@ -61,7 +61,7 @@
 #include "src/serving/text/sampling_request.hpp"
 #include "src/serving/text/session_hint.hpp"
 #include "src/serving/text/stop_sequences.hpp"
-#include "src/serving/vision/video_jobs.hpp"
+#include "src/serving/vision/video_jobs/cpp/video_jobs.hpp"
 
 namespace gufo::server {
 namespace {
@@ -175,6 +175,39 @@ std::vector<GufoHttpHeaderView> ToHeaderViews(
     });
   }
   return views;
+}
+
+// Frames a response for a caller that writes the bytes itself instead of
+// handing them to the transport: status line, every header from
+// BuildResponseHeaders - so the header set has the one home the pipeline uses -
+// then Content-Length and Connection, the two fields the transport normally
+// adds. Returns the byte count, or 0 having written nothing when `buf` cannot
+// hold the whole reply. Assumes `resp` carries neither Content-Length nor
+// Connection itself - true of every answer framed here today, which are only
+// the health ones - because the transport adds both and a second copy would be
+// a duplicate header on the wire.
+std::size_t WriteAnswerBytes(const HttpResponse& resp, std::uint8_t* buf,
+                             std::size_t buf_len) {
+  std::string head =
+      "HTTP/1.1 " + std::to_string(resp.status) + " " + resp.reason + "\r\n";
+  for (const auto& [name, value] : BuildResponseHeaders(resp)) {
+    head += name;
+    head += ": ";
+    head += value;
+    head += "\r\n";
+  }
+  head += "Content-Length: " + std::to_string(resp.body.size()) +
+          "\r\nConnection: close\r\n\r\n";
+  const std::size_t total = head.size() + resp.body.size();
+  if (total > buf_len) {
+    Logger::Error("http", "event=liveness_reply_too_small bytes=" +
+                              std::to_string(total) +
+                              " capacity=" + std::to_string(buf_len));
+    return 0;
+  }
+  std::memcpy(buf, head.data(), head.size());
+  std::memcpy(buf + head.size(), resp.body.data(), resp.body.size());
+  return total;
 }
 
 // ---------------------------------------------------------------------------
@@ -293,7 +326,8 @@ struct CompatibilityAllowances {
 
 // Validate the text subset before dispatch so a client never gets an answer
 // to a different request. Responses also supports streamed output. A request
-// without `model` runs on the first served model; `served_model` names it.
+// without a nonempty `model` runs on the first served model; `served_model`
+// names it.
 std::optional<HttpResponse> ReadCompatibilityOptions(
     const json::Value& body, TextGenerationBackend& backend,
     std::string* served_model, std::string_view token_field,
@@ -302,17 +336,18 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
     const CompatibilityAllowances& allowances = {}) {
   if (!body.is_object())
     return InvalidCompatibilityRequest("request body must be an object");
-  std::optional<std::string> requested;
+  std::optional<std::string_view> requested;
   if (const auto* model = body.find("model"); model != nullptr) {
     if (!model->is_string())
       return InvalidCompatibilityRequest("'model' must be a string");
-    requested = model->str();
+    if (!model->str().empty())
+      requested = model->str();
   }
-  const auto served = ResolveServedModel(backend, requested);
+  auto served = ResolveServedModel(backend, requested);
   if (!served)
     return Err(404, "Not Found", "requested model is not loaded",
                "invalid_request_error", "model_not_found");
-  *served_model = served->id;
+  *served_model = std::move(served->id);
   for (const std::string field : {"stream", "echo", "store", "background"}) {
     const auto* value = body.find(field);
     if (value == nullptr)
@@ -825,11 +860,12 @@ std::optional<HttpResponse> DecodeCompatibilityChat(
     ChatApi api, const HttpRequest& req, TextGenerationBackend& b,
     DecodedChatRequest* decoded) {
   auto environment = ChatEnvironment(b);
+  std::string served_model;
   environment.compatibility =
-      [&b](ChatApi api, const json::Value& body, std::optional<bool> thinking,
-           std::size_t* max_tokens, sampling::SamplingConfig* sampling) {
+      [&b, &served_model](ChatApi api, const json::Value& body,
+                          std::optional<bool> thinking, std::size_t* max_tokens,
+                          sampling::SamplingConfig* sampling) {
         SessionHint::FromBody(body);
-        std::string served_model;
         if (api == ChatApi::kResponses)
           return ReadCompatibilityOptions(
               body, b, &served_model, "max_output_tokens", max_tokens, sampling,
@@ -842,15 +878,10 @@ std::optional<HttpResponse> DecodeCompatibilityChat(
                                          .output_config = true,
                                          .tools = true});
       };
-  if (auto error = DecodeChatRequest(api, req.body, environment,
-                                     /*require_model=*/true, decoded))
+  if (auto error = DecodeChatRequest(api, req.body, environment, decoded))
     return error;
-  // The request runs on the served model it names, else on the first; that
-  // name is also the session class it leases and the name its reply carries.
-  const auto served = ResolveServedModel(
-      b, decoded->model ? std::optional<std::string_view>(*decoded->model)
-                        : std::nullopt);
-  decoded->served_model = served ? served->id : b.model_id();
+  // Use the same model for generation and the reply as validation selected.
+  decoded->served_model = std::move(served_model);
   decoded->chat.model = decoded->served_model;
   return std::nullopt;
 }
@@ -1486,6 +1517,30 @@ bool HttpServer::start(std::string* error) {
   config.handler_context = this;
   config.device_lost = on_device_lost;
   config.device_lost_context = this;
+  // Answers a health poll the connection budget refused. No request slot
+  // exists on this path, so the answer reaches scheduler state only - an
+  // atomic load behind a short shared_ptr snapshot lock - and never a queue, a
+  // batch or a device call, which is what keeps it from taking work past the
+  // budget. The device tick makes the same call every 100 ms. A reply that
+  // cannot be framed returns 0 and the poll is closed unanswered; nothing may
+  // unwind into the transport's frames from here.
+  const auto liveness = [](void* context, std::uint8_t* buf,
+                           std::size_t buf_len) noexcept -> std::size_t {
+    auto* self = static_cast<HttpServer*>(context);
+    if (self == nullptr || buf == nullptr)
+      return 0;
+    try {
+      return WriteAnswerBytes(self->health_answer(), buf, buf_len);
+    } catch (...) {
+      Logger::Error("http", "event=liveness_reply_failed");
+      return 0;
+    }
+  };
+  // The slot-free path reads only the request line, not the credentials.
+  if (!api_keys_.table()) {
+    config.liveness = liveness;
+    config.liveness_context = this;
+  }
 
   std::string err_msg;
   server_ = gufo_http_server_start(&config, on_error, &err_msg);
@@ -1579,11 +1634,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
   if (req.method == "GET" &&
       (req.path == "/" || req.path == "/health" || req.path == "/v1/health" ||
        req.path == "/healthz")) {
-    if (device_lost())
-      return DeviceLost();
-    json::Value body = json::Value::object();
-    body["status"] = "ok";
-    return Ok(body);
+    return health_answer();
   }
   if (req.method == "GET" && (req.path == "/ready" || req.path == "/v1/ready" ||
                               req.path == "/readyz")) {
@@ -1735,6 +1786,16 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
              "invalid_request_error", "not_found");
 }
 
+// The request pipeline and the slot-free poll share the liveness response.
+// `device_lost()` also fires the shutdown hook.
+HttpResponse HttpServer::health_answer() {
+  if (device_lost())
+    return DeviceLost();
+  json::Value body = json::Value::object();
+  body["status"] = "ok";
+  return Ok(body);
+}
+
 bool HttpServer::device_lost() {
   const bool lost = (backend_ != nullptr && backend_->device_lost()) ||
                     (embeddings_ != nullptr && embeddings_->device_lost()) ||
@@ -1793,6 +1854,8 @@ std::string HttpServer::route_model_id(const HttpRequest& req) const {
     return decisions_ != nullptr ? decisions_->model_id : "";
   if (embeddings_ != nullptr && IsEmbeddingsApiPath(req.path))
     return embeddings_->model_id();
+  if (rerank_ != nullptr && IsRerankApiPath(req.path))
+    return rerank_->model_id();
   if (backend_ == nullptr)
     return "";
   // Text routes run on the served model their JSON body names (session
@@ -1802,7 +1865,7 @@ std::string HttpServer::route_model_id(const HttpRequest& req) const {
   try {
     const auto body = json::parse(req.body);
     if (const auto* model = body.is_object() ? body.find("model") : nullptr;
-        model != nullptr && model->is_string())
+        model != nullptr && model->is_string() && !model->str().empty())
       requested = model->str();
   } catch (const std::exception&) {
     // No JSON body: the first served model.
@@ -1835,15 +1898,10 @@ void HttpServer::dispatch_request(const GufoHttpRequestView& view,
     req.headers.emplace_back(view_str(view.headers[i].name),
                              view_str(view.headers[i].value));
   }
-  if (auto peer = view_str(view.peer_addr); !peer.empty()) {
-    req.client_id = std::move(peer);
+  if (auto client = view_str(view.client_addr); !client.empty()) {
+    req.client_id = std::move(client);
   }
   req.request_id = "r" + std::to_string(next_request.fetch_add(1) + 1);
-  GufoHttpCancel* cancel = view.cancel;
-  req.is_cancelled = [cancel] {
-    return cancel != nullptr && gufo_http_cancel_is_cancelled(cancel) != 0;
-  };
-
   bool traced = false;
   std::string traced_stream;
   std::mutex traced_mutex;
@@ -1884,6 +1942,17 @@ void HttpServer::dispatch_request(const GufoHttpRequestView& view,
   const Trace::RequestScope trace_scope(req.request_id);
   const SessionHint::Scope hint_scope;
   try {
+    if (view.cancel != nullptr) {
+      // Generation may retain a copy of the check after the handler returns.
+      std::shared_ptr<const GufoHttpCancel> cancel(
+          gufo_http_cancel_retain(view.cancel), gufo_http_cancel_release);
+      if (!cancel)
+        throw std::bad_alloc();
+      req.is_cancelled = [cancel = std::move(cancel)] {
+        return gufo_http_cancel_is_cancelled(cancel.get()) != 0;
+      };
+    }
+
     // The transport refuses a request it could not read whole; the reply
     // carries the usual headers and log line.
     const int rejection = view.rejection;

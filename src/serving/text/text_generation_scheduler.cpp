@@ -1482,8 +1482,9 @@ struct TextGenerationScheduler::Impl {
   void AlignToLiveFrontier(ScheduledRequest& request) const {
     const auto chat_template = std::exchange(request.align_frontier, {});
     if (!chat_template || !runner_pool->AlignToLiveFrontier(
-                              request.prompt, request.cache_prefix_tokens,
-                              *chat_template, request.session_class))
+                              request.prompt, request.prompt_context,
+                              request.cache_prefix_tokens, *chat_template,
+                              request.session_class))
       return;
     // The aligned prompt stays below the context; keep its output room.
     const auto context =
@@ -1616,9 +1617,8 @@ struct TextGenerationScheduler::Impl {
   // between two checks.
   static constexpr std::size_t kStateLeadTokens = 1024;
 
-  /// Reserves the tokens `request` claims at admission, reclaiming idle
-  /// sessions' state when short. False when they do not fit now; throws
-  /// for a request that can never fit.
+  /// Reserves the tokens `request` claims at admission, reclaiming idle state
+  /// when short; throws when `request` can never fit.
   [[nodiscard]] bool ReserveState(
       const std::shared_ptr<ScheduledRequest>& request) {
     if (request->state_ticket)
@@ -1631,9 +1631,10 @@ struct TextGenerationScheduler::Impl {
           "prompt has " + std::to_string(request->prompt.size()) +
               " tokens but the shared session state holds at most " +
               std::to_string(runner_pool->MaxPromptTokens()));
-    auto ticket = runner_pool->ReserveState(*tokens, request->prompt,
-                                            request->prompt_context.get(),
-                                            request->session_class);
+    auto ticket = runner_pool->ReserveState(
+        *tokens, request->prompt, request->prompt_context,
+        request->cache_prompt, request->cache_prefix_tokens,
+        request->session_class);
     if (!ticket)
       return false;
     request->state_ticket = std::move(*ticket);
@@ -3413,14 +3414,9 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->cache_prefix_tokens = metadata.cache_prefix_tokens;
   // A client replays the previous answer as text, and the next prompt's
   // tokenization of it need not match the sampled tokens (#1154). Comparing
-  // that text needs exact per-token decoding, and a prompt context must
-  // allow the rewrite.
-  const auto* prompt_context = request->prompt_context.get();
-  if (metadata.cache_prompt &&
-      (prompt_context == nullptr ||
-       (prompt_context->TokenizationIndependent() &&
-        prompt_context->cache_identity.empty())) &&
-      impl_->incremental_text_is_exact)
+  // that text needs exact per-token decoding. A prompt context with image
+  // positions decides at admission whether it can move them (#1539).
+  if (metadata.cache_prompt && impl_->incremental_text_is_exact)
     request->align_frontier = metadata.chat_template;
   request->stop_at_eos = metadata.stop_at_eos;
   request->requested_max_tokens = max_tokens;
@@ -3535,10 +3531,8 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
       throw TextGenerationError(TextGenerationErrorCode::kDeviceLost,
                                 kDeviceLostMessage);
     }
-    // Queued requests first claim the free sessions of their class; only the
-    // rest wait, so only they count against the pending limits. `--max-pending
-    // 0` thus admits work for a free session and refuses everything else
-    // (#1206).
+    // Queued requests take free sessions first. A zero limit still allows
+    // a free session and refuses work that would have to wait (#1206).
     // Both pending limits apply within the request's session class, so a
     // backlog in one class never refuses a class whose sessions are idle.
     const auto same_class = [&](const auto& queued) {
@@ -3550,8 +3544,9 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
           std::ranges::count_if(pending.requests, same_class));
     const std::size_t free_sessions =
         impl_->FreeSessions(request->session_class);
-    if (class_queued >=
-        impl_->scheduler_policy.max_pending_requests + free_sessions) {
+    if (class_queued >= free_sessions &&
+        class_queued - free_sessions >=
+            impl_->scheduler_policy.max_pending_requests) {
       refused = true;
       refusal_code = TextGenerationErrorCode::kQueueFull;
       refusal_message = "text generation pending queue is full";
@@ -3568,9 +3563,9 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
               ? std::size_t{0}
               : static_cast<std::size_t>(
                     std::ranges::count_if(client->requests, same_class));
-      if (client_queued >=
-          impl_->scheduler_policy.max_pending_requests_per_client +
-              free_sessions) {
+      if (client_queued >= free_sessions &&
+          client_queued - free_sessions >=
+              impl_->scheduler_policy.max_pending_requests_per_client) {
         refused = true;
         refusal_code = TextGenerationErrorCode::kClientQueueFull;
         refusal_message = "text generation client pending queue is full";

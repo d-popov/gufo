@@ -11,12 +11,14 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "gufo/ext/registry.hpp"
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/formats/gguf/cpp/gguf_template_scan.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/logging/trace.hpp"
+#include "src/runtime/mem/ledger.hpp"
 #include "src/serving/api/api_routes.hpp"
 #include "src/serving/launch/provider_option_selection.hpp"
 #include "src/serving/launch/serve_launch_context.hpp"
@@ -136,6 +138,9 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
                  "access=admin key\n";
     return ServeResult{.exit_code = 2};
   }
+
+  // Before any runner samples the host for its cache budget.
+  mem::SetHostReserveBytes(config.cache_ram_reserve_bytes);
   // Every text runner declares a scheduling profile and the host splits
   // prompt passes beside decoders by layers.
   if (config.prefill_chunk_given) {
