@@ -19,6 +19,8 @@ This module holds the state and the rules (storage, limits, the conversation, re
 Python 3.11+ standard library only.
 """
 
+from __future__ import annotations
+
 import base64
 import json
 import re
