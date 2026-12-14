@@ -6966,7 +6966,7 @@ void OverBudgetCaptureReclaimsForItsMetadata() {
     ComponentTextCache cache(runner, 2, kRam, disk);
     const auto prefix = std::span(prompt).first(64);
     {
-      auto first = cache.Acquire(prefix, {}, {}, true, 0, true, false);
+      auto first = cache.Acquire(prefix, {}, {}, true, 0, true, 0, false);
       append(*runner, first, prefix);
       publish(first, prefix);
       (void)first->Commit({}, {}, {prefix.begin(), prefix.end()});
