@@ -302,7 +302,7 @@ Scripts send the admin token as `X-Admin-Token: <token>` or
 | `--secure-cookie` | | always mark the sign-in cookies `Secure` |
 | `--keys-file FILE` | none | the server's `--api-key-file`; enables the API keys section |
 | `--admin-token-file FILE` | `$XDG_CONFIG_HOME/gufo-monitor/admin-token` | admin token, the only way into the monitor: browser sign-in, scripts, keys and accounts; created if missing |
-| `--management-config FILE` | off | enable local model downloads and serving-profile controls for the admin |
+| `--management-config FILE` | `~/.config/gufo-monitor/management.json` | Models page: downloads and serving profiles; off while the file is missing |
 | `--billing-config FILE` | none | enable the credits portal ([Credits portal](#credits-portal)); needs `--keys-file` |
 | `--env-file FILE` | `.env` next to the script if present, else `$XDG_CONFIG_HOME/gufo-monitor/.env` | settings such as `GUFO_PUBLIC_URL` ([Public URL](#public-url-env)); a missing default file is fine |
 | `--stats-file FILE` | `$XDG_CONFIG_HOME/gufo-monitor/stats.sqlite` | hourly sums for the last 24 h / 7 days tile; created (mode 0600) if missing |
@@ -326,9 +326,10 @@ WantedBy=default.target
 
 ## Models and serving
 
-Pass `--management-config /path/to/management.json` and open the monitor directly
-at `http://127.0.0.1:8099`. Sign in as admin and choose **Models**. Management
-requests through the public host or a forwarding proxy are rejected.
+The Models page is the admin's: sign in as admin and choose **Models** (the same
+session works through the public host). It exists while the management
+configuration file does, by default `~/.config/gufo-monitor/management.json`;
+`--management-config` only moves that file.
 
 ```json
 {

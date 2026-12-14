@@ -422,10 +422,8 @@ class MonitorHttpTest(unittest.TestCase):
                 payload = json.dumps({"action": "install", "target": "test-q4"})
                 self.assertEqual(self.request("GET", endpoint)[0].status, 401)
                 self.assertEqual(self.request("POST", endpoint, body=payload)[0].status, 401)
-                for proxy in ({"CF-Connecting-IP": "198.51.100.1"},
-                              {"X-Forwarded-Host": "portal.example"},
-                              {"Host": "portal.example"}):
-                    self.assertEqual(self.request("POST", endpoint, headers | proxy, payload)[0].status, 404)
+                for proxy in ({"CF-Connecting-IP": "198.51.100.1"}, {"X-Forwarded-Host": "portal.example"}):
+                    self.assertEqual(self.request("POST", endpoint, headers | proxy, json.dumps({"action": "install"}))[0].status, 400)
                 self.assertEqual(self.request("POST", endpoint, headers | {
                     "Origin": "http://another.example"}, payload)[0].status, 403)
                 self.assertFalse(installed.exists())

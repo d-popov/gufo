@@ -2532,23 +2532,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """What the pages show: the monitor link and the admin areas for "admin"."""
         admin = self._admin()
         state = {"admin": admin}
-        if admin and self._management_local():
+        if admin and self._management_enabled():
             state["management"] = True
         self._json(200, json.dumps(state).encode())
 
-    def _management_local(self) -> bool:
-        """Only direct loopback requests, not the public portal's reverse proxy."""
-        if self.server.management is None or not is_loopback(self.client_address[0]):
-            return False
-        if any(name.lower().startswith(("x-forwarded-", "cf-"))
-               or name.lower() in ("forwarded", "x-real-ip") for name in self.headers):
-            return False
-        port = self.server.server_port
-        return self.headers.get_all("Host") in ([f"127.0.0.1:{port}"],
-                                                [f"localhost:{port}"], [f"[::1]:{port}"])
+    def _management_enabled(self) -> bool:
+        """Management is the admin's whenever its configuration exists."""
+        return self.server.management is not None
 
     def _management(self, page: bool = False):
-        if not self._management_local():
+        if not self._management_enabled():
             return self._error(404, "not_found")
         if not self._admin():
             return self._redirect("/?admin") if page else self._error(401, "unauthorized")
@@ -2557,7 +2550,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         manager = self.server.management
         if self.command == "POST":
             origin = self.headers.get("Origin")
-            if origin is not None and origin != "http://" + self.headers["Host"]:
+            if origin is not None and urllib.parse.urlsplit(origin).netloc != self.headers["Host"]:  # https behind a proxy too
                 return self._error(403, "origin not allowed")
             body = self._read_json()
             errors = management_module().ManagementError
@@ -3828,8 +3821,9 @@ def parse_args(argv=None):
                              "scripts (X-Admin-Token or Authorization: Bearer), key and account "
                              "management; created (mode 0600) if missing")
     parser.add_argument("--management-config", type=Path,
-                        help="enable direct-localhost admin controls for the configured Gufo "
-                             "catalog command and systemd user services")
+                        default=config / "gufo-monitor" / "management.json",
+                        help="Models page for the admin: the catalog command and the launch "
+                             "environment of serving profiles; the page is off while the file is missing")
     parser.add_argument("--billing-config", type=Path,
                         help="enable prepaid credits and the public portal (needs --keys-file)")
     parser.add_argument("--stats-file", type=Path,
@@ -3942,12 +3936,12 @@ def main(argv=None) -> int:
     voice = (VoiceServices(args.asr_url, args.tts_url, args.tts_voice, set(args.asr_ignore_language))
              if args.asr_url else None)
     manager = None
-    if args.management_config:
+    if args.management_config.exists():  # no flag to set: admins get the Models page once the file exists
         module = management_module()
         try:
             manager = module.Management(args.management_config)
         except (OSError, ValueError, module.ManagementError) as error:
-            print(f"gufo-monitor: --management-config: {error}", file=sys.stderr)
+            print(f"gufo-monitor: {args.management_config}: {error}", file=sys.stderr)
             return 2
     server = Server((args.bind, args.port), monitor, admin, args.secure_cookie, keys, service,
                     chat_key, args.chat_model, chat_store, library, voice, shares, manager)
