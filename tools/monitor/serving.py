@@ -389,7 +389,7 @@ def unit_text(profile, runtime):
              "[Unit]", f"Description=Gufo profile {profile['label']}".replace("\n", " "),
              "RequiresMountsFor=" + " ".join(_quote(path) for path in dict.fromkeys(
                  [runtime["repo"], *runtime["model_roots"], *([runtime["storage_root"]] if "storage_root" in runtime else [])])),
-             "", "[Service]"]
+             "StartLimitIntervalSec=600", "StartLimitBurst=5", "", "[Service]"]
     if "tmp_dir" in runtime:
         lines.append("Environment=" + _quote("TMPDIR=" + runtime["tmp_dir"]))
     lines += [f"ExecStartPre=-/usr/bin/mv -f {_quote(log)} {_quote(log + '.1')}",
@@ -398,6 +398,8 @@ def unit_text(profile, runtime):
               f"ExecStop={_exec([*podman, 'stop', '--ignore', '--time', '20', name])}",
               "TimeoutStopSec=30s",
               "SuccessExitStatus=143",  # podman run returns the container's SIGTERM status after a stop
+              # A GPU hang or crash brings the server back; a stop from the page (exit 143) does not.
+              "Restart=on-failure", "RestartSec=10s",
               f"StandardOutput=append:{log}", f"StandardError=append:{log}", ""]
     return "\n".join(lines)
 

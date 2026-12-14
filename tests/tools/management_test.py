@@ -382,6 +382,8 @@ class ManagementTest(unittest.TestCase):
         unit = (self.units / "gufo-fresh.service").read_text()
         self.assertIn('"--oom-score-adj" "900"', unit)
         self.assertIn('"--memory" "90g" "--memory-swap" "90g"', unit)
+        self.assertIn("Restart=on-failure", unit)  # a crash or GPU hang brings the server back
+        self.assertIn("SuccessExitStatus=143", unit)  # but a stop from the page does not
         manager.save_profile(self.llm("fresh"))
         unit = (self.units / "gufo-fresh.service").read_text()
         self.assertIn('"--oom-score-adj" "900"', unit)
