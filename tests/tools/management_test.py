@@ -351,7 +351,8 @@ class ManagementTest(unittest.TestCase):
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         try:
             deadline = time.time() + 6
-            while not (directory / "second").exists() and time.time() < deadline:
+            while time.time() < deadline and not (
+                    (directory / "second").exists() and (directory / "second").read_text().strip()):
                 time.sleep(0.05)
             listening = float((directory / "listening").read_text())
             began = float((directory / "second").read_text())

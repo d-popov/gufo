@@ -28,13 +28,15 @@ void EmitDecodeRouteTelemetry(const models::QwenModelWeights& weights,
   }
 }
 
-void ExecuteDecodeStep(QwenGpuArena& arena,
-                       const models::QwenModelWeights& weights,
-                       const QwenExecutionPolicy& policy,
-                       tokenization::TokenId token_id, std::uint32_t pos,
-                       bool compute_logits,
-                       QwenRecurrentStateIo recurrent_state,
-                       models::qwen::vision::DeviceInput* image_input) {
+template<bool Adapted>
+void ExecuteDecodeStepImpl(QwenGpuArena& arena,
+                           const models::QwenModelWeights& weights,
+                           const QwenExecutionPolicy& policy,
+                           tokenization::TokenId token_id, std::uint32_t pos,
+                           bool compute_logits,
+                           QwenRecurrentStateIo recurrent_state,
+                           models::qwen::vision::DeviceInput* image_input,
+                           const DeviceLoraPlan* lora) {
   const auto* rope = image_input != nullptr ? image_input->rope() : nullptr;
   (void)token_id;
   const auto& config = weights.config;
@@ -100,6 +102,12 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
           decode_scratch.normed.data(), ssm_scratch.qkv.data(),
           attention_scratch.k.data(), attention_scratch.v.data(),
           q_projection_size, kv_size, hidden_size, arena.stream);
+      if constexpr (Adapted)
+        AddInputs(*lora, l, decode_scratch.normed.data(), 1,
+                  {{kLoraAttnQ, ssm_scratch.qkv.data()},
+                   {kLoraAttnK, attention_scratch.k.data()},
+                   {kLoraAttnV, attention_scratch.v.data()}},
+                  arena.stream);
       // De-interleave Q and Gate from attn_q projection
       LaunchUnpackQG(ssm_scratch.qkv.data(), attention_scratch.q.data(),
                      ssm_scratch.gate.data(), config.num_attention_heads,
@@ -193,6 +201,14 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
           ssm_scratch.gate.data(), ssm_scratch.alpha.data(),
           ssm_scratch.beta.data(), hidden_size, ssm_qkv_size, ssm_inner_size,
           time_step_rank, arena.stream);
+      // The recurrence captures replay rows, so these add first.
+      if constexpr (Adapted)
+        AddInputs(*lora, l, decode_scratch.normed.data(), 1,
+                  {{kLoraSsmQkv, ssm_scratch.qkv.data()},
+                   {kLoraSsmGate, ssm_scratch.gate.data()},
+                   {kLoraSsmAlpha, ssm_scratch.alpha.data()},
+                   {kLoraSsmBeta, ssm_scratch.beta.data()}},
+                  arena.stream);
       LaunchSSMConvRecurrence(
           ssm_scratch.qkv.data(),
           static_cast<const float*>(layer.ssm_conv1d.data), recurrent_state,
@@ -210,6 +226,13 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
                  attention_scratch.output.data(), hidden_size, ssm_inner_size,
                  arena.stream);
     }
+    if constexpr (Adapted) {
+      lora->Add(LoraSite(l, kLoraMixerOut), ssm_scratch.out.data(),
+                attention_scratch.output.data(), 1, LowRankRegime::SmallRows,
+                arena.stream);
+      SteerRows(*lora, LoraSite(l, kLoraMixerOut),
+                attention_scratch.output.data(), 1, hidden_size, arena.stream);
+    }
 
     {
       gufo::models::qwen::ResidualAdd(module_ctx, decode_scratch.hidden,
@@ -224,16 +247,34 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
       }
     }
 
-    // Fused SwiGLU FFN
-    {
-      // Non-fused FFN, routed through the module. Same fused SwiGLU kernel +
-      // same down GEMV as the former inline calls; behavior identical. The
-      // module reads the arena device spans (x = d_normed, act_scratch =
-      // d_ffn_act, out = d_ffn_out) directly.
+    if (Adapted && HasFfnInputs(*lora, l)) {
+      const auto width = config.intermediate_size;
+      const auto* x = decode_scratch.normed.data();
+      auto* gate = ffn_scratch.gate.data();
+      auto* up = ffn_scratch.up.data();
+      LaunchGEMV(layer.ffn_gate.data, layer.ffn_gate.type, x, gate, width,
+                 hidden_size, arena.stream);
+      LaunchGEMV(layer.ffn_up.data, layer.ffn_up.type, x, up, width,
+                 hidden_size, arena.stream);
+      AddInputs(*lora, l, x, 1, {{kLoraFfnGate, gate}, {kLoraFfnUp, up}},
+                arena.stream);
+      LaunchBatchedSwiGLUActivation(gate, up, ffn_scratch.activation.data(),
+                                    nullptr, width, arena.stream);
+      LaunchGEMV(layer.ffn_down.data, layer.ffn_down.type,
+                 ffn_scratch.activation.data(), ffn_scratch.out.data(),
+                 hidden_size, width, arena.stream);
+    } else {
       const auto ffn_view = gufo::models::qwen::MakeFfnView(layer, config);
       gufo::models::qwen::FfnForward(
           module_ctx, ffn_view, decode_scratch.normed, ffn_scratch.activation,
           ffn_scratch.activation, ffn_scratch.activation, ffn_scratch.out);
+    }
+    if constexpr (Adapted) {
+      lora->Add(LoraSite(l, kLoraFfnDown), ffn_scratch.activation.data(),
+                ffn_scratch.out.data(), 1, LowRankRegime::SmallRows,
+                arena.stream);
+      SteerRows(*lora, LoraSite(l, kLoraFfnDown), ffn_scratch.out.data(), 1,
+                hidden_size, arena.stream);
     }
 
     // Residual Add
@@ -264,7 +305,34 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
     // 5. Parallel GPU Argmax
     LaunchBatchedGPUArgmax(decode_scratch.logits.data(), d_out_token, 1,
                            vocab_size, ffn_scratch.out, arena.stream);
+    if constexpr (Adapted)
+      CheckLoraLogits(decode_scratch.logits.data(), d_out_token, 1, vocab_size,
+                      arena.stream);
   }
+}
+
+void ExecuteDecodeStep(QwenGpuArena& arena,
+                       const models::QwenModelWeights& weights,
+                       const QwenExecutionPolicy& policy,
+                       tokenization::TokenId token_id, std::uint32_t pos,
+                       bool compute_logits,
+                       QwenRecurrentStateIo recurrent_state,
+                       models::qwen::vision::DeviceInput* image_input) {
+  ExecuteDecodeStepImpl<false>(arena, weights, policy, token_id, pos,
+                               compute_logits, recurrent_state, image_input,
+                               nullptr);
+}
+void ExecuteAdaptedDecodeStep(QwenGpuArena& arena,
+                              const models::QwenModelWeights& weights,
+                              const QwenExecutionPolicy& policy,
+                              tokenization::TokenId token_id, std::uint32_t pos,
+                              bool compute_logits,
+                              QwenRecurrentStateIo recurrent_state,
+                              models::qwen::vision::DeviceInput* image_input,
+                              const DeviceLoraPlan& lora) {
+  ExecuteDecodeStepImpl<true>(arena, weights, policy, token_id, pos,
+                              compute_logits, recurrent_state, image_input,
+                              &lora);
 }
 
 }  // namespace gufo::hip

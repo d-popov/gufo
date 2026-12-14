@@ -32,6 +32,7 @@
 #include "src/serving/decision/decision_service.hpp"
 #include "src/serving/embed/embedding_service.hpp"
 #include "src/serving/embed/rerank_service.hpp"
+#include "src/serving/media/media_service.hpp"
 #include "src/serving/text/session_hint.hpp"
 #include "tests/serving/api/http_server_test_support.hpp"
 #include "tests/serving/metrics/metrics_values.hpp"
@@ -168,25 +169,6 @@ std::string HeaderField(const std::string& response, std::string_view name) {
     line_start = stop + 2;
   }
   return {};
-}
-
-// The body of a chunked HTTP/1.1 response, as the client reassembles it.
-std::string ChunkedBody(const std::string& response) {
-  std::size_t cursor = response.find("\r\n\r\n");
-  assert(cursor != std::string::npos);
-  cursor += 4;
-  std::string body;
-  for (;;) {
-    const auto line_end = response.find("\r\n", cursor);
-    assert(line_end != std::string::npos);
-    const auto size =
-        std::stoul(response.substr(cursor, line_end - cursor), nullptr, 16);
-    if (size == 0) {
-      return body;
-    }
-    body += response.substr(line_end + 2, size);
-    cursor = line_end + 2 + size + 2;
-  }
 }
 
 // `--trace` keeps what a text request carried in and out under the id the
@@ -366,6 +348,99 @@ void TestLogLevelNames() {
   assert(LogLevelName(LogLevel::kError) == "error");
 }
 
+// #1737: browser OpenAI clients (the OpenAI JS SDK, ONLYOFFICE's AI plugin)
+// preflight with their own `x-stainless-*` headers. The preflight echoes the
+// requested names once each is a valid token, and keeps the fixed list
+// otherwise.
+void TestCorsPreflight() {
+  RunningServer server;
+  const auto preflight = [&](std::string_view path,
+                             std::string_view request_headers) {
+    std::string request = "OPTIONS " + std::string(path) +
+                          " HTTP/1.1\r\nHost: x\r\n"
+                          "Origin: onlyoffice://plugin\r\n"
+                          "Access-Control-Request-Method: POST\r\n";
+    if (!request_headers.empty()) {
+      request +=
+          "Access-Control-Request-Headers: " + std::string(request_headers) +
+          "\r\n";
+    }
+    const auto response = server.Send(request + "\r\n");
+    ExpectStatus(response, 204);
+    return response;
+  };
+  const auto allow_headers_count = [](const std::string& response) {
+    std::string head = response.substr(0, response.find("\r\n\r\n"));
+    for (char& c : head)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::size_t count = 0;
+    for (auto at = head.find("\r\naccess-control-allow-headers:");
+         at != std::string::npos;
+         at = head.find("\r\naccess-control-allow-headers:", at + 1)) {
+      ++count;
+    }
+    return count;
+  };
+  constexpr std::string_view kStainless =
+      "authorization,x-stainless-arch,x-stainless-lang,x-stainless-os,"
+      "x-stainless-package-version,x-stainless-retry-count,x-stainless-"
+      "runtime,x-stainless-runtime-version";
+  constexpr std::string_view kEchoed =
+      "authorization, x-stainless-arch, x-stainless-lang, x-stainless-os, "
+      "x-stainless-package-version, x-stainless-retry-count, x-stainless-"
+      "runtime, x-stainless-runtime-version";
+  for (const std::string_view path :
+       {"/v1/models", "/v1/chat/completions", "/v1/completions",
+        "/v1/responses", "/v1/messages", "/v1/embeddings",
+        "/v1/audio/transcriptions", "/v1/audio/speech",
+        "/v1/images/generations", "/v1/files/abc/content"}) {
+    const auto response = preflight(path, kStainless);
+    assert(HeaderField(response, "Access-Control-Allow-Origin") == "*");
+    assert(HeaderField(response, "Access-Control-Allow-Headers") == kEchoed);
+    assert(allow_headers_count(response) == 1);
+    assert(HeaderField(response, "Vary") == "Access-Control-Request-Headers");
+    assert(HeaderField(response, "Access-Control-Allow-Methods").find("POST") !=
+           std::string::npos);
+  }
+  // Optional whitespace is trimmed, and empty list elements are skipped.
+  assert(HeaderField(preflight("/v1/models", " Content-Type ,\tX-Foo "),
+                     "Access-Control-Allow-Headers") == "Content-Type, X-Foo");
+  assert(HeaderField(preflight("/v1/models", ",authorization,,x-a, "),
+                     "Access-Control-Allow-Headers") == "authorization, x-a");
+  // Repeated fields form one list, in order.
+  const auto repeated = server.Send(
+      "OPTIONS /v1/models HTTP/1.1\r\nHost: x\r\n"
+      "Access-Control-Request-Headers: authorization\r\n"
+      "Access-Control-Request-Headers: x-a, x-b\r\n\r\n");
+  ExpectStatus(repeated, 204);
+  assert(HeaderField(repeated, "Access-Control-Allow-Headers") ==
+         "authorization, x-a, x-b");
+  // A malformed list falls back to the fixed list, and so does a list with no
+  // names or no list at all.
+  for (const std::string_view bad :
+       {"authorization, bad header", "x-a;b", "\"x-a\"", "x-\xc3\xa9", ", ,"}) {
+    const auto response = preflight("/v1/models", bad);
+    assert(HeaderField(response, "Access-Control-Allow-Headers") ==
+           "Content-Type, Authorization, Range");
+    assert(allow_headers_count(response) == 1);
+  }
+  const auto plain = preflight("/v1/models", "");
+  assert(HeaderField(plain, "Access-Control-Allow-Headers") ==
+         "Content-Type, Authorization, Range");
+  assert(HeaderField(plain, "Vary") == "Access-Control-Request-Headers");
+  // The actual requests still carry the allowed origin.
+  const auto models = server.Send(
+      "GET /v1/models HTTP/1.1\r\nOrigin: onlyoffice://plugin\r\n\r\n");
+  ExpectStatus(models, 200);
+  assert(HeaderField(models, "Access-Control-Allow-Origin") == "*");
+  assert(HeaderField(models, "Access-Control-Allow-Headers") ==
+         "Content-Type, Authorization, Range");
+  const auto chat = server.Send(
+      "POST /v1/chat/completions HTTP/1.1\r\nOrigin: onlyoffice://plugin\r\n"
+      "Content-Length: 1\r\n\r\n{");
+  assert(HeaderField(chat, "Access-Control-Allow-Origin") == "*");
+}
+
 void TestFramingAndMetrics() {
   RunningServer server({.max_request_body_bytes = 8192});
   const auto lowercase_head = [](const std::string& response) {
@@ -516,6 +591,31 @@ void TestExpectContinue() {
   ExpectStatus(server.Send("POST /echo HTTP/1.1\r\nExpect: 100-continue\r\n"
                            "Content-Length: 8193\r\n\r\n"),
                413);
+}
+
+// The images of a request share 3/4 of the body limit, at least 20 MiB
+// (#1971): two 11 MiB images fit a 32 MiB body in every chat API.
+void TestImageBudgetFollowsBodyLimit() {
+  RunningServer server({.max_request_body_bytes = std::size_t{32} << 20});
+  server.backend->image_support = true;
+  const auto url = "data:image/png;base64," +
+                   std::string((std::size_t{11} << 20) / 3 * 4, 'A');
+  const auto chat_image =
+      R"({"type":"image_url","image_url":{"url":")" + url + R"("}})";
+  ExpectStatus(server.Post("/v1/chat/completions",
+                           R"({"model":"test","messages":[{"role":"user",)"
+                           R"("content":[)" +
+                               chat_image + "," + chat_image + "]}]}"),
+               200);
+  assert(server.backend->LastCall().chat.messages.back().images.size() == 2);
+  const auto input_image =
+      R"({"type":"input_image","image_url":")" + url + R"("})";
+  ExpectStatus(server.Post("/v1/responses",
+                           R"({"model":"test","input":[{"role":"user",)"
+                           R"("content":[)" +
+                               input_image + "," + input_image + "]}]}"),
+               200);
+  assert(server.backend->LastCall().chat.messages.back().images.size() == 2);
 }
 
 void TestFallbackBackendMetrics() {
@@ -927,8 +1027,9 @@ void TestLlamaSlotsAndMetrics() {
     assert(slot.find("state")->as_double() == (processing ? 1 : 0));
     assert(slot.find("task_id")->as_double() ==
            slot.find("id_task")->as_double());
-    for (const char* key : {"n_prompt_tokens", "n_prompt_tokens_cache",
-                            "n_prompt_tokens_processed"}) {
+    for (const char* key :
+         {"n_prompt_tokens", "n_prompt_tokens_cache",
+          "n_prompt_tokens_processed", "prompt_ms", "predicted_ms"}) {
       assert(slot.find(key)->is_number());
     }
     assert(slot.find("prompt")->is_string() &&
@@ -968,6 +1069,8 @@ void TestLlamaSlotsAndMetrics() {
       .processed_prompt_tokens = 2,
       .generated_tokens = 3,
       .remaining_tokens = 5,
+      .prefill_ms = 12.5,
+      .decode_ms = 30.25,
   };
   slots = gufo::json::parse(get("/v1/slots"));
   assert(slots.size() == 2);
@@ -978,7 +1081,10 @@ void TestLlamaSlotsAndMetrics() {
          busy.member_size("id_task") == 42 &&
          busy.member_size("n_prompt_tokens") == 10 &&
          busy.member_size("n_prompt_tokens_cache") == 8 &&
-         busy.member_size("n_prompt_tokens_processed") == 2);
+         busy.member_size("n_prompt_tokens_processed") == 2 &&
+         busy.find("prompt_ms")->as_double() == 12.5 &&
+         busy.find("predicted_ms")->as_double() == 30.25);
+  assert(slots.items()[0].find("predicted_ms")->as_double() == 0.0);
   const auto& token = busy.find("next_token")->items().front();
   assert(token.member_size("n_remain") == 5 &&
          token.member_size("n_decoded") == 3);
@@ -1018,7 +1124,7 @@ void TestLlamaSlotsAndMetrics() {
           .budget_bytes = 4096,
           .used_bytes = 1024,
           .available_bytes = 3072,
-      };
+  };
   const auto budget_metrics = get("/metrics");
   assert(budget_metrics.find("gufo_prompt_state_budget_bytes 4096\n") !=
          std::string::npos);
@@ -4192,6 +4298,118 @@ std::string EmbeddingPost(int port, std::string_view body,
                     "\r\n\r\n" + std::string(body)});
 }
 
+// A server with only an experimental media service lists the model with its
+// capability and routes, reports readiness, and answers the media routes
+// before the MiniMax H3 video routes, which stay unconfigured.
+class UpscaleRunner final
+    : public gufo::ext::experimental::FramePostprocessRunner {
+public:
+  gufo::ext::experimental::FramePostprocessCapabilities Capabilities()
+      const override {
+    return {.upscale_factors = {2},
+            .interpolate = false,
+            .max_interpolation_times = 0,
+            .max_input_width = 0,
+            .max_input_height = 0,
+            .request_options = {}};
+  }
+};
+
+// Writes a known object so a socket test can check a streamed download.
+class PromptObjectRunner final
+    : public gufo::ext::experimental::ObjectGenerationRunner {
+public:
+  bool Generate(const gufo::ext::experimental::ObjectGenerationRequest& request,
+                const gufo::ext::CancellationCheck&,
+                const gufo::ext::experimental::MediaProgress&,
+                gufo::ext::experimental::ObjectGenerationResult* result,
+                std::string*) override {
+    // Over one streamed chunk, so the download spans several writes.
+    const std::string bytes =
+        "glTF" + request.prompt + std::string(std::size_t{3} << 19, 'x');
+    result->data.assign(bytes.begin(), bytes.end());
+    return true;
+  }
+  gufo::ext::experimental::ObjectGenerationCapabilities Capabilities()
+      const override {
+    return {.prompt = gufo::ext::experimental::MediaSupport::kRequired,
+            .image = gufo::ext::experimental::MediaSupport::kUnsupported,
+            .seed = false,
+            .steps = false,
+            .guidance = false,
+            .formats = {"glb"},
+            .request_options = {}};
+  }
+};
+
+void TestMediaService() {
+  const auto root =
+      std::filesystem::temp_directory_path() / "gufo-http-server-media-test";
+  std::filesystem::remove_all(root);
+  {
+    auto service = std::make_shared<gufo::server::MediaService>(
+        std::make_unique<UpscaleRunner>(),
+        gufo::server::MediaServiceOptions{.storage_root = root,
+                                          .model_id = "upscaler"});
+    HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, nullptr, {},
+                      nullptr, nullptr, nullptr, nullptr, service);
+    std::string error;
+    assert(server.start(&error));
+    std::jthread worker([&] { server.run(false); });
+    const int port = server.port();
+    const auto models =
+        SendParts("127.0.0.1", port, {"GET /v1/models HTTP/1.1\r\n\r\n"});
+    ExpectStatus(models, 200);
+    assert(models.find("\"id\":\"upscaler\"") != std::string::npos);
+    assert(models.find("\"capability\":\"frame_postprocess\"") !=
+           std::string::npos);
+    assert(models.find("\"/v1/images/upscale\"") != std::string::npos);
+    const auto ready =
+        SendParts("127.0.0.1", port, {"GET /ready HTTP/1.1\r\n\r\n"});
+    ExpectStatus(ready, 200);
+    assert(ready.find("\"model\":\"upscaler\"") != std::string::npos);
+    const auto upscale = EmbeddingPost(
+        port, "{}", "Content-Type: application/json\r\n", "/v1/videos/upscale");
+    ExpectStatus(upscale, 400);
+    assert(upscale.find("\"param\":\"video\"") != std::string::npos);
+    const auto music = EmbeddingPost(
+        port, "{}", "Content-Type: application/json\r\n", "/v1/audio/music");
+    ExpectStatus(music, 503);
+    const auto videos =
+        SendParts("127.0.0.1", port, {"GET /v1/videos/x HTTP/1.1\r\n\r\n"});
+    ExpectStatus(videos, 503);
+    assert(videos.find("video_service_unavailable") != std::string::npos);
+    server.stop();
+  }
+  {
+    // A finished job's content streams through the socket whole.
+    auto service = std::make_shared<gufo::server::MediaService>(
+        std::make_unique<PromptObjectRunner>(),
+        gufo::server::MediaServiceOptions{.storage_root = root,
+                                          .model_id = "objects"});
+    HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, nullptr, {},
+                      nullptr, nullptr, nullptr, nullptr, service);
+    std::string error;
+    assert(server.start(&error));
+    std::jthread worker([&] { server.run(false); });
+    const auto response =
+        EmbeddingPost(server.port(), R"({"prompt":"chair"})",
+                      "Content-Type: application/json\r\nPrefer: wait\r\n",
+                      "/v1/3d/generations");
+    ExpectStatus(response, 200);
+    assert(response.find("model/gltf-binary") != std::string::npos);
+    assert(response.find("Preference-Applied: wait") != std::string::npos);
+    const auto body_start = response.find("glTFchair");
+    assert(body_start != std::string::npos);
+    std::size_t xs = 0;
+    for (std::size_t i = body_start; i < response.size(); ++i)
+      xs += response[i] == 'x' ? 1 : 0;
+    assert(xs == (std::size_t{3} << 19));
+    server.stop();
+  }
+  std::filesystem::remove_all(root);
+}
+
 void TestDecisionService() {
   auto service = std::make_shared<gufo::server::DecisionService>();
   service->model_id = "d1-test";
@@ -5029,8 +5247,10 @@ int main() {
   TestForwardedClientPerRequest();
   TestLoadingResponder();
   TestQueryParameters();
+  TestCorsPreflight();
   TestFramingAndMetrics();
   TestExpectContinue();
+  TestImageBudgetFollowsBodyLimit();
   TestFallbackBackendMetrics();
   TestLlamaProps();
   TestApplyTemplate();
@@ -5079,6 +5299,7 @@ int main() {
   TestAdmittedStreamHeaders();
   TestEmbeddingService();
   TestRerankService();
+  TestMediaService();
   TestDecisionService();
   TestAuthorization();
   TestApiKeyFileParsing();

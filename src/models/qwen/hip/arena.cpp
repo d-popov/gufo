@@ -21,7 +21,6 @@
 namespace gufo::hip {
 namespace {
 
-constexpr std::size_t kMaxTargetLayerTaps = 5;
 constexpr std::array<std::uint8_t, 8> kCompactSnapshotMagic = {
     'G', 'Q', 'K', 'V', 'S', 'N', 'P', '1'};
 constexpr std::uint32_t kCompactSnapshotVersion = 1;
@@ -420,7 +419,11 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   AddAllocation(maximum_weight, sizeof(hip_bfloat16), &scratch);
 
   auto& state = usage.request_state_bytes;
-  CheckedAdd(KvBytes(config, max_context, policy), &state);
+  const auto declaration = DeclareState(config, max_context, policy);
+  const auto count = gufo::mem::DemandMapped() ? gufo::mem::StateBytes::kPages
+                                               : gufo::mem::StateBytes::kSize;
+  CheckedAdd(declaration.ContextBytes(count), &state);
+  CheckedAdd(declaration.Bytes(kLoraScratch, count), &scratch);
 
   CheckedAdd(RecurrentStateBytes(config, policy), &state);
   return usage;
@@ -448,6 +451,7 @@ gufo::mem::StateDeclaration QwenGpuArena::DeclareState(
   const auto& shape = state.buffer(0).shape;
   (void)CheckedMultiply(CheckedMultiply(shape.segments, shape.rows),
                         shape.row_bytes);
+  (void)state.Fixed(kLoraScratchBytes);
   return state;
 }
 
@@ -502,7 +506,12 @@ std::size_t QwenGpuArena::SnapshotPayloadBytes(
           CheckedMultiply(config_.num_key_value_heads, config_.head_dim)),
       policy_.UsesFp16AttentionKv() ? 2 * sizeof(std::uint16_t)
                                     : 2 * sizeof(float));
-  return GetMemoryUsage().request_state_bytes - unused;
+  // Snapshots copy exact rows; the state claim rounds KV up to whole pages
+  // where state is demand-mapped (KvBytes), which a snapshot never holds.
+  const auto exact_kv = DeclareState(config_, max_context_, policy_)
+                            .ContextBytes(gufo::mem::StateBytes::kSize);
+  const auto kv_padding = KvBytes(config_, max_context_, policy_) - exact_kv;
+  return GetMemoryUsage().request_state_bytes - kv_padding - unused;
 }
 
 void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,
@@ -795,7 +804,8 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle, stream));
-    hipblaslt_gemm = std::make_unique<HipblasLtGemm>();
+    hipblaslt_gemm = std::make_unique<HipblasLtGemm>(
+        HipblasLtGemmOptions{.instance = "arena"});
 
     const std::size_t hidden_size = config_.hidden_size;
     const std::size_t intermediate_size = config_.intermediate_size;

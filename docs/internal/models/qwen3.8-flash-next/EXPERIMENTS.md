@@ -1,5 +1,34 @@
 # Qwen3.8 Flash-Next experiments
 
+## Text LoRA up to rank 512 (December 12, 2026)
+
+**Retained.** Above rank 64 the F16 tile runs in passes of 64 ranks. On 2,048 rows of the mixer at rank 512 it took 2.88 ms against 27.63 ms for the original kernel with F16 input (hot `low_rank_bench`, gfx1151). A synthetic rank-512 adapter at all 96 sites added 15.5 to 16.1% to prefill; see the [server runs](BENCHMARKS.md#text-lora-above-rank-64-december-12-2026).
+
+## Tiled text LoRA prefill (December 12, 2026)
+
+**Retained.** Above rank 4, a dense prefill update with F16-stored factors runs as one F16 WMMA launch per term, with one block per 16-row tile. With F16 input on 2,048 rows, the mixer at rank 64 fell from 2,009 to 420 µs and shared down from 1,270 to 96 µs (hot `low_rank_bench`, F16 factors, gfx1151). FP32 input wider than 2,048 keeps the original kernel below rank 16, where the tile measured slower (mixer at rank 8 in an earlier run that sent it through the tile: 619 against 465 µs). Ranks 1–4 keep the original kernel. See the [paired server runs](BENCHMARKS.md#tiled-text-lora-prefill-december-12-2026).
+
+## Split text LoRA decode (December 12, 2026)
+
+**Retained.** Splitting the reduction across compute units and expanding in a second launch cut one-row rank-64 mixer time from 38.11 to 7.40 µs. Small updates can still pay for that extra launch. At rank 5 the mixer cost 0.27 µs more and shared down cost 0.40 µs more. These are hot `low_rank_bench` times with F16 factors and FP32 input on gfx1151. Ranks 1–4 keep the original kernel. See the [paired server runs](BENCHMARKS.md#split-text-lora-decode-december-12-2026) for the revisions and the impact on full decode.
+
+## Text LoRA factor storage (December 12, 2026)
+
+| Experiment | Outcome |
+| --- | --- |
+| Adapter factors stored as F16 within the relative cutoff, FP32 otherwise | **Retained**: resident factors and the update's factor reads halve for F16-fitting tensors (HUIHUI-V2 2.18 → 1.09 MiB). On one matched-token history, mean KL against FP32 factors matches a 1e-6 change of the adapter scale and p99 is higher ([quality](QUALITY.md#gguf-text-lora-with-f16-factors-december-12-2026)); AR prefill −2.1% and decode −1.3% with a synthetic rank-64 adapter; with HUIHUI-V2 prefill +0.01 to +0.41% and decode +0.02 to +0.04% over three rounds, too few to show equivalence ([benchmarks](BENCHMARKS.md#text-lora-factor-storage-december-12-2026)). |
+
+## DFlash2 sampled prior (December 9, 2026)
+
+incoai drafter (Q4_K_M), UD-Q4_K_XL, default sampling. The sampled prior is re-measured with every draft
+verified (12 calibration prompts, thinking on and off, 8,563 observed drafts). The last bin, where most
+sampled positions fall, keeps 88% of drafts against the former prior's 0.96.
+
+| Experiment | Outcome |
+| --- | --- |
+| New sampled prior | **Retained**: 12 evaluation prompts × 3 seeds × 768 tokens, alternating builds: C1 decode 62.0 → 63.1 tok/s (+1.7%); C4 97.7 → 99.5 tok/s (+1.8%). Greedy is unchanged. |
+| Sampled DFlash2 proposals at half the request's temperature | Rejected: C1 61.9 → 59.5 tok/s (−4.0%); sharper proposals make the policy verify more drafts than survive. |
+
 ## Lone greedy MTP gate and decode placement (November 29, 2026)
 
 PR #1459 head `030b996a`, ROCm 10.1, UD-Q4_K_XL, single user, `gufo bench -p 128 -n 256 -r 1`

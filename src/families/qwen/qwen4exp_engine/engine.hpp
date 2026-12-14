@@ -3,10 +3,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <gufo/ext/prompt_lookup.hpp>
 #include <gufo/ext/sampling.hpp>
 #include <gufo/ext/session_mode.hpp>
+#include <gufo/ext/text.hpp>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -28,6 +30,12 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
+
+namespace gufo::hip {
+class DeviceLoraModel;
+template<typename T>
+class SelectionFeedback;
+}  // namespace gufo::hip
 
 namespace gufo::core {
 class GgufReader;
@@ -55,6 +63,10 @@ namespace rocm {
 struct Qwen4expOps;
 }  // namespace rocm
 
+namespace distributed {
+class TpCommunicator;
+}  // namespace distributed
+
 struct ModelOptions {
   std::uint32_t max_context = 4096;
   /// Optional MTP draft sidecar (`mtp-...-shared-*.gguf`). Empty leaves
@@ -80,6 +92,10 @@ struct ModelOptions {
   /// The model's per-launch operator table (required; rocm/qwen4exp_ops.hpp
   /// in qwen4exp_kernels). Outlives the Model.
   const rocm::Qwen4expOps* ops = nullptr;
+  /// TP=2: this rank's connected communicator. Each rank then loads its share
+  /// of the split weights and every forward sums the split blocks with the
+  /// peer. Null runs the whole model on one host.
+  std::shared_ptr<distributed::TpCommunicator> tp_communicator;
 };
 
 class Session;
@@ -107,6 +123,11 @@ public:
   /// The model this engine runs (ModelOptions::traits).
   [[nodiscard]] const ModelTraits& traits() const noexcept {
     return *options_.traits;
+  }
+  /// The TP communicator (ModelOptions::tp_communicator); null on one host.
+  [[nodiscard]] const std::shared_ptr<distributed::TpCommunicator>&
+  TpCommunicator() const noexcept {
+    return options_.tp_communicator;
   }
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
@@ -173,6 +194,20 @@ public:
     return *tokenizer_;
   }
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
+  /// Whether request adapters can target this model: its traits name
+  /// adapter sites (ModelTraits::TextLoraSites) and it runs the built-in
+  /// GGUF weights and stages.
+  [[nodiscard]] bool SupportsTextLora() const noexcept;
+  /// Uploads a GGUF adapter declaring only the supported trunk sites.
+  /// Throws std::invalid_argument for an unsupported model or adapter.
+  ext::TextLoraRegistration RegisterLora(const std::string& path);
+  /// A control-vector GGUF steering every trunk layer's mixer and MoE
+  /// writes (ablation) or its MoE write (addition).
+  ext::TextLoraRegistration RegisterSteering(const std::string& path,
+                                             ext::TextAdapterKind kind);
+  [[nodiscard]] const hip::DeviceLoraModel& LoraModel() const noexcept {
+    return *lora_model_;
+  }
   /// Worst-case private device state, including the configured rollback cap.
   [[nodiscard]] std::size_t SessionBytes(core::SessionMode mode,
                                          std::uint32_t context) const;
@@ -221,6 +256,31 @@ private:
   bool draft_subset_{false};
   /// Special tokens at the start of every session's draft table.
   std::uint32_t draft_specials_{0};
+  /// MTP: the draft table's on-demand extension groups
+  /// (ModelTraits::DraftExtension) by token ID: the bit of the group holding
+  /// it, and the bits of the groups it triggers.
+  std::vector<std::uint16_t> draft_extension_group_;
+  std::vector<std::uint16_t> draft_extension_widens_;
+  /// DraftVocab's view of the groups.
+  struct DraftExtensionSet {
+    const std::vector<std::uint16_t>* group;
+    const std::vector<std::uint16_t>* widens;
+    [[nodiscard]] std::uint32_t Group(std::int32_t id) const noexcept {
+      return At(*group, id);
+    }
+    [[nodiscard]] std::uint32_t Widens(std::int32_t id) const noexcept {
+      return At(*widens, id);
+    }
+    [[nodiscard]] static std::uint32_t At(
+        const std::vector<std::uint16_t>& bits, std::int32_t id) noexcept {
+      return id >= 0 && static_cast<std::size_t>(id) < bits.size()
+                 ? bits[static_cast<std::size_t>(id)]
+                 : 0;
+    }
+  };
+  [[nodiscard]] DraftExtensionSet draft_extension() const noexcept {
+    return {&draft_extension_group_, &draft_extension_widens_};
+  }
   /// Leading output rows the draft head scores (ModelTraits::DraftVocabPrefix).
   std::uint32_t draft_prefix_;
   /// DFlash2: those special tokens, and whether the drafter has the draft
@@ -229,9 +289,18 @@ private:
   bool d2_subset_{false};
   /// Prefix and special tokens: always in the small head.
   [[nodiscard]] bool InDraftSubset(std::int32_t token) const;
+  /// Loaded without custom stages or a custom weight source.
+  bool builtin_traversal_{false};
+  /// Request adapter state (the extension's device LoRA runtime), held by
+  /// pointer so this header needs no HIP declarations.
+  std::unique_ptr<hip::DeviceLoraModel> lora_model_;
+  /// Draft widths of batched cycles whose target applies request adapters.
+  std::unique_ptr<hip::SelectionFeedback<MtpBatchController>>
+      adapted_batch_policy_;
 
   friend class Session;
   friend class ContinuationAdapter;
+  friend struct LoraTestAccess;
 };
 
 /// One conversation's context. Sync feeds a prompt (reusing whatever prefix
@@ -288,10 +357,20 @@ public:
                                 DecodeResult* result,
                                 std::string* error_msg = nullptr,
                                 bool stop_at_eos = true,
-                                std::uint32_t occupancy = 1);
+                                std::uint32_t occupancy = 1,
+                                std::optional<std::uint32_t> drafts = {});
+  /// The draft count DecodeStep would choose for these arguments, if it
+  /// drafts; a TP=2 peer runs the step with this count (DecodeStep's
+  /// `drafts`), so both ranks verify chains of the same width.
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecode(
+      std::size_t max_tokens, const sampling::SamplerState& sampler,
+      std::uint32_t occupancy = 1) const;
   struct BatchOutcome {
     bool completed{false};
     std::string error{};
+    /// What the failure threw, when it threw: its type tells a constraint's
+    /// runtime failure, which a TP=2 peer meets too, from this rank's own.
+    std::exception_ptr exception{};
   };
   struct DecodeRequest {
     Session* session;
@@ -300,11 +379,24 @@ public:
     DecodeResult* result;
     bool stop_at_eos{true};
     BatchOutcome* outcome{nullptr};
+    /// The draft count to run (PlanDecode's, possibly a peer's) in place of
+    /// this session's own choice; a batch's shared plan overrides it.
+    std::optional<std::uint32_t> drafts{};
   };
   /// A false return may include completed peers. Inspect each outcome; only
   /// sessions whose persistent state was partly mutated become invalid.
   [[nodiscard]] static bool DecodeBatch(std::span<const DecodeRequest> requests,
                                         std::string* error_msg = nullptr);
+  /// DecodeBatch with a given batch plan (PlanBatch's, possibly a peer's) in
+  /// place of the timing-based one: none runs each request with its own
+  /// `drafts`.
+  [[nodiscard]] static bool DecodeBatchPlanned(
+      std::span<const DecodeRequest> requests,
+      std::optional<std::uint32_t> plan, std::string* error_msg = nullptr);
+  /// The draft count a batch of these requests would share, from measured
+  /// cycle timings; none when its members plan alone (sampled, no drafter).
+  [[nodiscard]] static std::optional<std::uint32_t> PlanBatch(
+      std::span<const DecodeRequest> requests);
   struct AdvanceRequest {
     Session* session;
     std::int32_t token;
@@ -332,6 +424,12 @@ public:
   void ConfigureVision(std::shared_ptr<const qwen::vision::Prompt> prompt);
   /// A new request reusing cached context starts its own acceptance history.
   void ResetDraftPolicy();
+  /// Applies `selection` (null or empty: stock) to every following target
+  /// pass. A changed selection invalidates a populated context, which the
+  /// next Sync replays; an equivalent one keeps it. The draft heads keep
+  /// their original weights. Returns whether this call invalidated the
+  /// context.
+  bool InstallLora(std::shared_ptr<const ext::TextLoraSelection> selection);
 
   struct SpeculativeStats {
     std::uint64_t cycles{0};
@@ -377,8 +475,9 @@ public:
 private:
   friend class Model;
   friend class ContinuationAdapter;
+  friend struct LoraTestAccess;
   Session(std::shared_ptr<Model> model, std::unique_ptr<rocm::Session> session);
-  void ResetImpl(bool reuse_mtp);
+  void ResetImpl(bool reuse_scratch);
 
   /// Receives the index of a boundary and its in-pass checkpoint view, or
   /// null when the live session is at the boundary.
@@ -426,9 +525,12 @@ private:
                                 std::string* error_msg,
                                 std::span<const std::uint8_t> propose = {});
   template<class Request>
-  static bool RunIsolatedBatch(std::span<const Request> requests,
-                               std::string* error_msg);
+  static bool RunIsolatedBatch(
+      std::span<const Request> requests, std::string* error_msg,
+      const std::optional<std::uint32_t>* plan = nullptr);
+  /// `plan`, when given, replaces the batch's timing-based plan.
   static bool DecodeBatchImpl(std::span<const DecodeRequest> requests,
+                              const std::optional<std::uint32_t>* plan,
                               std::string* error_msg);
   static bool EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
                                 std::string* error_msg);
@@ -445,6 +547,11 @@ private:
   bool AppendLookup(PendingDecode& pending, bool stop_at_eos,
                     std::size_t minimum = 1, bool require_resume = false,
                     bool long_match = false);
+  /// A greedy drafterless step: verifies the grammar's forced tokens after
+  /// the anchor, at most `cap` rows in all.
+  void AppendForcedSpan(PendingDecode& pending,
+                        const sampling::SamplerState& sampler, bool stop_at_eos,
+                        std::size_t cap);
   /// Appends lossless grammar-implied literal tokens within `grammar_cap`.
   bool AppendGrammarDraft(PendingDecode& pending,
                           const sampling::SamplerState& sampler,
@@ -452,9 +559,21 @@ private:
   /// Grammar tokens (0 .. available) worth verifying after DFlash2 drafts.
   [[nodiscard]] std::size_t D2GrammarRows(PendingDecode& pending,
                                           const sampling::SamplerState& sampler,
-                                          std::size_t available) const;
+                                          std::size_t available);
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
+  /// Digest of the installed adapter selection, empty for stock. Snapshots
+  /// carry it and restore only under the same selection.
+  [[nodiscard]] std::span<const std::uint8_t> LoraIdentity() const noexcept;
+  /// The batched draft policy of this session's target (stock or adapted).
+  /// Shared by the model's sessions, so decode calls on one model are
+  /// serialized, as for the stock policy.
+  [[nodiscard]] MtpBatchController& BatchPolicy() const;
+  /// The greedy DFlash2 calibration and long-run rate of this session's
+  /// target.
+  [[nodiscard]] Dflash2Calibration& D2Calibration();
+  [[nodiscard]] Dflash2Calibration& D2ChainCalibration();
+  [[nodiscard]] Dflash2Rate& D2Rate();
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
@@ -501,6 +620,8 @@ private:
   speculative::DraftVocab draft_vocab_;
   bool draft_vocab_stale_{false};
   std::vector<std::int32_t> draft_added_;
+  /// Table slots the draft extension duplicates (SyncDraftVocab).
+  std::vector<std::uint32_t> draft_covered_;
   /// After the token history is replaced: the table restarts from it.
   void ForgetDraftVocab() noexcept { draft_vocab_stale_ = true; }
   /// Brings the draft table up to the committed tokens.
@@ -526,6 +647,15 @@ private:
   /// string, picking a value): observed over / estimated survivals, recent
   /// cycles weighing most, since such guesses succeed or fail by context.
   Dflash2ChainRatio d2_free_{}, d2_free_sampled_{};
+  /// Greedy DFlash2 acceptance, chain calibration and long-run rate under
+  /// one adapter selection, so a request's widths never depend on another
+  /// selection's history, stock included (d2_cal_ and d2_rate_ are the stock
+  /// ones).
+  struct D2Estimates {
+    Dflash2Calibration cal, chain_cal;
+    Dflash2Rate rate;
+  };
+  std::unique_ptr<hip::SelectionFeedback<D2Estimates>> d2_adapted_;
   /// Sampled widths learn within the request only.
   void ResetSampledDraftPolicy() {
     d2_cal_sampled_ =

@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/formats/image/image.hpp"
 #include "src/serving/api/api_keys.hpp"
 #include "src/serving/text/generation_metrics.hpp"
 #include "src/serving/text/text_generation_backend.hpp"
@@ -36,6 +37,7 @@ class ImageService;
 class EmbeddingService;
 struct DecisionService;
 class RerankService;
+class MediaService;
 class WebSocket;
 
 /// Whether a comma-separated header value lists the lowercase token.
@@ -55,6 +57,9 @@ struct HttpRequest {
   std::string client_id{"anonymous"};
   /// The key that authorized this request; null when authentication is off.
   std::shared_ptr<const ApiKey> api_key{};
+  /// Encoded bytes all of this request's images may read; the server sets
+  /// RequestImageBudgetBytes of its body limit.
+  std::size_t image_budget_bytes{core::kMaxEncodedImageBytes};
 
   /// URL-decoded value of a query param, or "" if absent.
   std::string query_param(const std::string& key) const;
@@ -88,10 +93,10 @@ struct HttpResponse {
 
   int status = 200;
   std::string reason = "OK";
-  std::string body;
-  std::vector<std::pair<std::string, std::string>> headers;
-  StreamingBody streaming_body;
-  std::string log_details;
+  std::string body{};
+  std::vector<std::pair<std::string, std::string>> headers{};
+  StreamingBody streaming_body{};
+  std::string log_details{};
   struct StreamLog {
     std::string details;
     std::string error_code;
@@ -109,8 +114,17 @@ struct HttpResponse {
 using Handler =
     std::function<HttpResponse(const HttpRequest&, TextGenerationBackend&)>;
 
+/// Encoded bytes all images of one request may read under a request body
+/// limit of `max_body_bytes`: what the body can carry as base64, and at least
+/// core::kMaxEncodedImageBytes, which also bounds each image.
+[[nodiscard]] constexpr std::size_t RequestImageBudgetBytes(
+    std::size_t max_body_bytes) noexcept {
+  return std::max(core::kMaxEncodedImageBytes, max_body_bytes / 4 * 3);
+}
+
 struct HttpServerOptions {
-  std::size_t max_request_body_bytes{static_cast<std::size_t>(8) * 1024 * 1024};
+  std::size_t max_request_body_bytes{static_cast<std::size_t>(128) * 1024 *
+                                     1024};
   std::size_t max_connections{16};
   std::string api_key;
   /// Named keys with per-key access and model limits; exclusive with
@@ -137,6 +151,10 @@ struct HttpServerOptions {
 /// are not resolved; IPv6 link-local literals may carry a `%<interface>` scope.
 bool IsListenAddress(const std::string& host);
 
+/// True once SIGINT or SIGTERM asked a running `HttpServer` (with
+/// `handle_signals`) to stop: its graceful shutdown has started.
+[[nodiscard]] bool ShutdownRequested() noexcept;
+
 /// Minimal bounded HTTP/1.1 server for trusted-LAN model serving.
 class HttpServer {
 public:
@@ -149,7 +167,8 @@ public:
              std::shared_ptr<ImageService> images = nullptr,
              std::shared_ptr<EmbeddingService> embeddings = nullptr,
              std::shared_ptr<DecisionService> decisions = nullptr,
-             std::shared_ptr<RerankService> rerank = nullptr);
+             std::shared_ptr<RerankService> rerank = nullptr,
+             std::shared_ptr<MediaService> media = nullptr);
   ~HttpServer();
 
   HttpServer(const HttpServer&) = delete;
@@ -198,6 +217,7 @@ private:
   std::shared_ptr<EmbeddingService> embeddings_;
   std::shared_ptr<DecisionService> decisions_;
   std::shared_ptr<RerankService> rerank_;
+  std::shared_ptr<MediaService> media_;
   HttpServerOptions options_;
   ApiKeyAuthority api_keys_;
   std::function<HttpResponse()> metrics_;

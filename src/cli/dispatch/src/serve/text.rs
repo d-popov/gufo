@@ -6,6 +6,7 @@ use super::{
 };
 use crate::abi::GufoCliBytes;
 use crate::draft::MTP_MODEL_HELP;
+use crate::lora::{GufoCliLora, Lora, LoraOptions};
 use crate::parser::{self, Kind, Parsed, Parser};
 use crate::provider::Declared;
 use crate::sampling::{GufoCliSampling, Sampling, SamplingOptions};
@@ -16,6 +17,7 @@ use crate::sampling::{GufoCliSampling, Sampling, SamplingOptions};
 #[repr(C)]
 pub struct GufoCliServeLlm {
     pub model: GufoCliBytes,
+    pub lora: GufoCliLora,
     /// `--mmproj`.
     pub vision_model_path: GufoCliBytes,
     pub served_model_names: *const GufoCliBytes,
@@ -60,12 +62,27 @@ pub struct GufoCliServeLlm {
     pub log_progress: bool,
     pub trace_path: GufoCliBytes,
     pub peek_sessions: GufoCliUnsigned,
+    /// `--tp-*`: one rank of a TP=2 pair.
+    pub tp_world_size: GufoCliUnsigned,
+    pub tp_rank: GufoCliUnsigned,
+    pub tp_bind: GufoCliBytes,
+    pub tp_peer: GufoCliBytes,
+    pub tp_token_file: GufoCliBytes,
+    /// Empty when not given.
+    pub tp_transport: GufoCliBytes,
+    pub tp_rdma_device: GufoCliBytes,
+    pub tp_rdma_port: GufoCliUnsigned,
+    pub tp_gid_index: GufoCliUnsigned,
+    /// Any `--tp-*` option other than `--tp-world-size` was given, even with
+    /// its default value.
+    pub tp_options_given: bool,
 }
 
 /// The parsed options; `None` keeps the default.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Config {
     pub model: Vec<u8>,
+    pub lora: Lora,
     pub vision_model_path: Vec<u8>,
     pub served_model_names: Vec<Vec<u8>>,
     pub max_context: Option<u64>,
@@ -100,12 +117,23 @@ pub(crate) struct Config {
     pub log_progress: bool,
     pub trace_path: Vec<u8>,
     pub peek_sessions: Option<u64>,
+    pub tp_world_size: Option<u64>,
+    pub tp_rank: Option<u64>,
+    pub tp_bind: Vec<u8>,
+    pub tp_peer: Vec<u8>,
+    pub tp_token_file: Vec<u8>,
+    pub tp_transport: Vec<u8>,
+    pub tp_rdma_device: Vec<u8>,
+    pub tp_rdma_port: Option<u64>,
+    pub tp_gid_index: Option<u64>,
+    pub tp_options_given: bool,
 }
 
 /// The arrays a `GufoCliServeLlm` points into.
 pub(crate) struct Ffi {
     _names: Vec<GufoCliBytes>,
     _classes: Vec<GufoCliBytes>,
+    _files: Vec<crate::lora::GufoCliLoraFile>,
 }
 
 impl Config {
@@ -114,7 +142,9 @@ impl Config {
         let names = texts(&self.served_model_names);
         let classes = texts(&self.session_classes);
         let bytes = |value: &Vec<u8>| GufoCliBytes::new(value);
+        let (lora, files) = self.lora.ffi();
         let config = GufoCliServeLlm {
+            lora,
             model: bytes(&self.model),
             vision_model_path: bytes(&self.vision_model_path),
             served_model_names: names.as_ptr(),
@@ -152,8 +182,18 @@ impl Config {
             log_progress: self.log_progress,
             trace_path: bytes(&self.trace_path),
             peek_sessions: unsigned(self.peek_sessions),
+            tp_world_size: unsigned(self.tp_world_size),
+            tp_rank: unsigned(self.tp_rank),
+            tp_bind: bytes(&self.tp_bind),
+            tp_peer: bytes(&self.tp_peer),
+            tp_token_file: bytes(&self.tp_token_file),
+            tp_transport: bytes(&self.tp_transport),
+            tp_rdma_device: bytes(&self.tp_rdma_device),
+            tp_rdma_port: unsigned(self.tp_rdma_port),
+            tp_gid_index: unsigned(self.tp_gid_index),
+            tp_options_given: self.tp_options_given,
         };
-        (config, Ffi { _names: names, _classes: classes })
+        (config, Ffi { _names: names, _classes: classes, _files: files })
     }
 }
 
@@ -168,6 +208,7 @@ with their prompt tail and generated text in memory for administrator keys \
 pub(crate) struct Options {
     parser: Parser,
     model: usize,
+    lora: LoraOptions,
     mmproj: usize,
     names: usize,
     context: usize,
@@ -202,6 +243,20 @@ pub(crate) struct Options {
     log_progress: usize,
     trace: usize,
     peek_sessions: usize,
+    tp: TpOptions,
+}
+
+/// The `--tp-*` option indices.
+struct TpOptions {
+    world_size: usize,
+    rank: usize,
+    bind: usize,
+    peer: usize,
+    token_file: usize,
+    transport: usize,
+    rdma_device: usize,
+    rdma_port: usize,
+    gid_index: usize,
 }
 
 impl Command for Options {
@@ -465,9 +520,91 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
         let trace = add(b"", b"--trace", b"PATH", TRACE_HELP, b"Logging", Kind::Bytes);
         let peek_sessions =
             add(b"", b"--peek-sessions", b"N", PEEK_HELP, b"Logging", Kind::Unsigned);
+        const TP: &[u8] = b"Tensor Parallel (TP=2)";
+        let tp = TpOptions {
+            world_size: add(
+                b"",
+                b"--tp-world-size",
+                b"N",
+                b"Hosts that split the model's weights: 1, or 2 for a TP=2 pair (Flash-Next; \
+default: 1)",
+                TP,
+                Kind::Unsigned32,
+            ),
+            rank: add(
+                b"",
+                b"--tp-rank",
+                b"N",
+                b"This host's rank: 0 serves HTTP, 1 runs rank 0's model calls and serves \
+nothing (default: 0)",
+                TP,
+                Kind::Unsigned32,
+            ),
+            bind: add(
+                b"",
+                b"--tp-bind",
+                b"ADDR:PORT",
+                b"Rank 0: address to accept rank 1 on, using PORT to PORT+2",
+                TP,
+                Kind::Bytes,
+            ),
+            peer: add(
+                b"",
+                b"--tp-peer",
+                b"HOST:PORT",
+                b"Rank 1: rank 0's --tp-bind",
+                TP,
+                Kind::Bytes,
+            ),
+            token_file: add(
+                b"",
+                b"--tp-token-file",
+                b"PATH",
+                b"File holding the pair's shared secret, 32 to 4096 random bytes; both ranks \
+read the same contents. It must belong to the serving user and be private to it (mode 0600 \
+or 0400)",
+                TP,
+                Kind::Bytes,
+            ),
+            transport: add(
+                b"",
+                b"--tp-transport",
+                b"MODE",
+                b"How the pair's control and cache connections carry frames: tcp or rdma \
+(default: tcp)",
+                TP,
+                Kind::Bytes,
+            ),
+            rdma_device: add(
+                b"",
+                b"--tp-rdma-device",
+                b"NAME",
+                b"RDMA device of the tensor exchanges (required with --tp-world-size 2)",
+                TP,
+                Kind::Bytes,
+            ),
+            rdma_port: add(
+                b"",
+                b"--tp-rdma-port",
+                b"N",
+                b"RDMA device port (default: 1)",
+                TP,
+                Kind::Unsigned32,
+            ),
+            gid_index: add(
+                b"",
+                b"--tp-gid-index",
+                b"N",
+                b"RDMA GID index (default: 0 on InfiniBand, the port's RoCE v2 GID on RoCE)",
+                TP,
+                Kind::Unsigned32,
+            ),
+        };
+        let lora = LoraOptions::register(&mut add);
         Self {
             parser,
             model,
+            lora,
             mmproj,
             names,
             context,
@@ -502,6 +639,7 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
             log_progress,
             trace,
             peek_sessions,
+            tp,
         }
     }
     fn parser(&mut self) -> &mut Parser {
@@ -519,10 +657,17 @@ fn check_cache_ram(value: &[u8]) -> Result<(), Vec<u8>> {
 }
 
 impl Options {
-    fn config(&self, parsed: &Parsed, names: Vec<Vec<u8>>, classes: Vec<Vec<u8>>) -> Config {
+    fn config(
+        &self,
+        parsed: &Parsed,
+        names: Vec<Vec<u8>>,
+        classes: Vec<Vec<u8>>,
+        lora: Lora,
+    ) -> Config {
         let bytes = |index| parsed.bytes(index).unwrap_or_default();
         Config {
             model: bytes(self.model),
+            lora: self.lora.finish(parsed, lora),
             vision_model_path: bytes(self.mmproj),
             served_model_names: names,
             max_context: parsed.unsigned(self.context),
@@ -557,6 +702,27 @@ impl Options {
             log_progress: parsed.flag(self.log_progress),
             trace_path: bytes(self.trace),
             peek_sessions: parsed.unsigned(self.peek_sessions),
+            tp_world_size: parsed.unsigned(self.tp.world_size),
+            tp_rank: parsed.unsigned(self.tp.rank),
+            tp_bind: bytes(self.tp.bind),
+            tp_peer: bytes(self.tp.peer),
+            tp_token_file: bytes(self.tp.token_file),
+            tp_transport: bytes(self.tp.transport),
+            tp_rdma_device: bytes(self.tp.rdma_device),
+            tp_rdma_port: parsed.unsigned(self.tp.rdma_port),
+            tp_gid_index: parsed.unsigned(self.tp.gid_index),
+            tp_options_given: [
+                self.tp.rank,
+                self.tp.bind,
+                self.tp.peer,
+                self.tp.token_file,
+                self.tp.transport,
+                self.tp.rdma_device,
+                self.tp.rdma_port,
+                self.tp.gid_index,
+            ]
+            .into_iter()
+            .any(|index| parsed.last(index).is_some()),
         }
     }
 }
@@ -567,6 +733,7 @@ pub(crate) fn parse(
     float: &dyn Fn(&[u8]) -> Option<f32>,
 ) -> Outcome<Config> {
     let mut options = Options::new(b"llm");
+    let mut lora = Lora::default();
     let mut names = ServedNames::default();
     let mut classes = Vec::new();
     let (names_index, cache_ram_index) = (options.names, options.cache_ram);
@@ -577,7 +744,8 @@ pub(crate) fn parse(
         declared,
         args,
         float,
-        &mut |index, _, value| {
+        &mut |index, name, value| {
+            options.lora.read(&mut lora, index, name, value)?;
             if index == names_index {
                 names.add(value)
             } else if index == cache_ram_index {
@@ -591,7 +759,7 @@ pub(crate) fn parse(
         },
     )?;
     Ok(parsed.map(|(server, tokens, parsed)| {
-        let config = options.config(&parsed, names.0, classes);
+        let config = options.config(&parsed, names.0, classes, lora);
         (server, tokens, config)
     }))
 }

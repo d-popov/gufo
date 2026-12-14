@@ -22,6 +22,9 @@
   rustPlatform,
   rocmPackages,
   libuuid,
+  # libibverbs, which TP=2 over RDMA loads at run time; tests check the leaf's
+  # transcribed verbs ABI against its headers.
+  rdma-core,
   python3,
   # XRT with the amdxdna plugin (.devops/nix/xrt): the NPU runtime. Null
   # only for revisions that predate it (the CI timing baseline).
@@ -44,6 +47,9 @@
   # With `checked`: CTest labels whose test executables the package also
   # builds and bundles (tools/ci/ctest_bundle.py), for Devlab's GPU runners.
   ctestLabels ? [ ],
+  # GPU code objects in the binary; the HIP runtime loads the one that matches
+  # the device. rocmPackages must carry kernels for every target listed.
+  gpuTargets ? [ "gfx1151" ],
   revision,
   sourceRoot ? ../..,
 }:
@@ -164,8 +170,10 @@ assert ctestLabels == [ ] || checked;
 stdenv.mkDerivation ({
   pname = if checked then "gufo-checked" else "gufo";
   version = packageVersion;
-  # Test builds configure the test tree, so they need the full source.
-  src = if checked then sourceRoot else productionSource;
+  # Test builds configure the test tree, so they need the full source. Named
+  # like the production source: a store path unpacks to /build/<hash>-source,
+  # which differs on every revision and so misses the compiler cache.
+  src = if checked then lib.cleanSourceWith { src = sourceRoot; name = "source"; } else productionSource;
   # The extension SDK pins the build toolchain, so it lives in its own output:
   # the runtime closure stays free of compilers and development libraries.
   outputs = [ "out" ] ++ lib.optional hasExtensionSdk "sdk";
@@ -177,7 +185,9 @@ stdenv.mkDerivation ({
     makeWrapper
     rustToolchain
     rocmPackages.clr
-  ] ++ lib.optional checked python3;
+    # cmake/hip_ccache_device.py, the HIP compiler launcher under ccache.
+    python3
+  ];
 
   buildInputs = [
     icu
@@ -194,6 +204,8 @@ stdenv.mkDerivation ({
   ]
   # Only tests link OpenSSL: they diff Gufo's hashes against it.
   ++ lib.optional checked openssl
+  # Headers only: platform_rdma_abi_test. Nothing links libibverbs.
+  ++ lib.optional checked rdma-core
   ++ lib.optional ((checked && hasJpegReference) || !hasRustJpeg) libjpeg
   ++ lib.optional (!hasRustPng) libpng
   ++ lib.optional (!hasRustHttp) curl
@@ -214,6 +226,7 @@ stdenv.mkDerivation ({
     "-DGUFO_FFMPEG_EXECUTABLE=${ffmpeg-headless}/bin/ffmpeg"
     "-DGUFO_FFPROBE_EXECUTABLE=${ffmpeg-headless}/bin/ffprobe"
     "-DCMAKE_HIP_COMPILER=${rocmPackages.llvm.clang}/bin/clang"
+    "-DCMAKE_HIP_ARCHITECTURES=${lib.concatStringsSep ";" gpuTargets}"
   ] ++ lib.optional (xrt != null) "-DXRT_DIR=${xrt}/opt/xilinx/xrt/share/cmake/XRT"
   ++ lib.optional (npuDesigns != null) "-DGUFO_NPU_PREBUILT_DESIGNS=${npuDesigns}/share/gufo/npu"
   ++ lib.optional (iron != null && npuDesigns == null) "-DGUFO_IRON_PYTHON=${iron}/bin/python3"
@@ -226,10 +239,13 @@ stdenv.mkDerivation ({
     "-DGUFO_EXTENSION_DIR_REVISIONS=${lib.concatMapStringsSep ";" extensionRevision extensions}"
   ];
 
-  # CI exposes a persistent /tmp/gufo-ccache through extra-sandbox-paths for
-  # C/C++ sources. Keep HIP uncached: Clang emits a bundled preprocessor output
-  # whose included headers ccache 4.13.6 does not record. A header-only change
-  # can then reuse a stale HIP object, including one from the timing baseline.
+  # CI exposes a persistent /tmp/gufo-ccache through extra-sandbox-paths.
+  # ccache alone sees only the host pass of a HIP compile, so a change to a
+  # header that only the device pass includes would reuse a stale HIP object,
+  # including one from the timing baseline. GUFO_CCACHE_HIP compiles HIP
+  # through cmake/hip_ccache_device.py, which keys each object on its
+  # preprocessed host and device passes. A revision without that launcher
+  # (an older timing baseline) ignores the option and compiles HIP uncached.
   preConfigure = cargoSetup + lib.optionalString (iron != null && npuDesigns == null) ''
     export PEANO_INSTALL_DIR=${iron.peano}
   '' + lib.optionalString checked ''
@@ -246,6 +262,7 @@ stdenv.mkDerivation ({
       export CCACHE_UMASK=000
       cmakeFlagsArray+=(
         "-DGUFO_CCACHE_PROGRAM=${ccache}/bin/ccache"
+        "-DGUFO_CCACHE_HIP=ON"
       )
       ${ccache}/bin/ccache --zero-stats
     fi
@@ -262,9 +279,13 @@ stdenv.mkDerivation ({
     # without rebuilding the unchanged HIP/BLAS compiler and kernel libraries.
     # XRT locates its amdxdna plugin beside libxrt_coreutil, which the NPU
     # module's (lib/gufo/libgufo_npu_xrt.so) RUNPATH finds in the merged XRT
-    # package.
+    # package. A TP=2 link over RDMA loads libibverbs by soname: rdma-core
+    # comes last, so a host rdma-core the user puts on LD_LIBRARY_PATH (for
+    # example one with an out-of-tree provider) wins; RDMAV_DRIVERS adds a
+    # provider to this one.
     wrapProgram "$out/bin/gufo" \
-      --prefix LD_LIBRARY_PATH : "${rocmRuntime}/lib"
+      --prefix LD_LIBRARY_PATH : "${rocmRuntime}/lib" \
+      --suffix LD_LIBRARY_PATH : "${lib.getLib rdma-core}/lib"
   '';
   installCheckPhase = ''
     runHook preInstallCheck
@@ -310,13 +331,13 @@ stdenv.mkDerivation ({
   '';
 
   passthru = {
-    inherit releaseVersion revision rocmPackages rocmRuntime extensionsFromLock xrt iron npuDesigns checked ctestLabels;
+    inherit releaseVersion revision rocmPackages rocmRuntime extensionsFromLock xrt iron npuDesigns checked ctestLabels gpuTargets;
     extensionMetadata = import ./extension-metadata.nix {
       inherit lib sourceRoot extensions extensionsFromLock;
     };
     toolchain = {
       targetPlatform = "x86_64-linux";
-      targetGpu = "gfx1151";
+      targetGpu = lib.concatStringsSep ";" gpuTargets;
       cxxCompiler = stdenv.cc.name;
       rocmVersion = rocmPackages.clr.version;
       hipClangVersion = rocmPackages.llvm.clang.version;
@@ -324,7 +345,7 @@ stdenv.mkDerivation ({
   };
 
   meta = with lib; {
-    description = "Gufo Engine — local inference runtime for AMD Strix Halo (gfx1151 GPU)";
+    description = "Gufo Engine — local inference runtime for AMD RDNA 3.5 APUs (gfx1151 Strix Halo, gfx1150 Strix Point)";
     homepage = "https://github.com/gufo-org/gufo";
     license = licenses.mit;
     platforms = [ "x86_64-linux" ];

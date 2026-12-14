@@ -16,6 +16,7 @@
 #include "mmq/ds41_mmq.h"
 #include "resident_api.h"
 #include <gufo/ext/host.hpp>
+#include <gufo/ext/experimental/arch.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/platform/os_info.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
@@ -63,7 +64,7 @@ int g_model_load_progress_tty;
 int hip_ok(hipError_t err, const char* what) {
   if (err == hipSuccess)
     return 1;
-  gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kError, "ds4",
+  gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kError, "ds41",
                                      "%s failed: %s", what,
                                      hipGetErrorString(err));
   return 0;
@@ -91,7 +92,7 @@ void hip_model_load_progress_note(uint64_t cached_bytes) {
                                  1024ull * 1024ull * 1024ull;
     g_model_load_progress_last = now;
     gufo::server::Logger::LogFormatted(
-        gufo::server::LogLevel::kInfo, "ds4",
+        gufo::server::LogLevel::kInfo, "ds41",
         "loading model tensors into device cache");
   }
 
@@ -103,7 +104,7 @@ void hip_model_load_progress_note(uint64_t cached_bytes) {
 
   // One milestone line per step instead of an in-place carriage return: the
   // shared logger owns the line format and applies the level threshold.
-  gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, "ds4",
+  gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, "ds41",
                                      "loading model tensors %.2f GiB cached",
                                      (double)cached_bytes / 1073741824.0);
   g_model_load_progress_last = now;
@@ -146,7 +147,7 @@ gufo::hip::WeightAllocator* hip_model_weight_allocator() {
       size_t free_b = 0, total_b = 0;
       (void)hipMemGetInfo(&free_b, &total_b);
       gufo::server::Logger::LogFormatted(
-          gufo::server::LogLevel::kWarn, "ds4",
+          gufo::server::LogLevel::kWarn, "ds41",
           "weights (%.2f GiB) do not fit the GPU memory heap (%.2f GiB free "
           "of %.2f GiB) above its %.2f GiB dispatch reserve; placing them in "
           "pageable managed memory, where the kernel may swap them and later "
@@ -324,16 +325,19 @@ extern "C" int ds41_gpu_init(void) {
   int dev = 0;
   if (!hip_ok(hipSetDevice(dev), "set device"))
     return 0;
-  int gfx1151 = 0;
+  int rdna35 = 0;
   hipDeviceProp_t prop;
   if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
-    gfx1151 = prop.major == 11 && prop.minor == 5;
-    gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, "ds4",
-                                       "backend initialized on %s (sm_%d%d)",
-                                       prop.name, prop.major, prop.minor);
+    /* Native MMQ runs on both RDNA 3.5 parts and sizes its grids from the
+     * device's CU count; this only selects the device-info initialisation
+     * and the log line. */
+    rdna35 = gufo::hip::IsRdna35(prop.gcnArchName);
+    gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, "ds41",
+                                       "backend initialized on %s (%s)",
+                                       prop.name, prop.gcnArchName);
   }
-  const bool mmq_ready = gfx1151 && ds41_mmq_init(dev) == 0;
-  gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, "ds4",
+  const bool mmq_ready = rdna35 && ds41_mmq_init(dev) == 0;
+  gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, "ds41",
                                      "native MMQ %s",
                                      mmq_ready ? "enabled" : "unavailable");
   return 1;

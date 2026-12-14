@@ -24,6 +24,11 @@ gufo extension list
 > and its build scripts run when it builds. Add only extensions whose source
 > you've read or whose author you trust, and pin each one to an exact revision.
 
+An extension can also serve a kind of model Gufo itself has none of: music and
+sound effects, upscaling and frame interpolation, or 3D objects. These run under
+`gufo serve audio-generation`, `frame-postprocess` and `object-generation`, on
+[experimental routes](server.md#other-model-services).
+
 There are two ways to add one: install it as a module into the Gufo you
 already have, or compile it into your own Gufo build.
 
@@ -66,7 +71,10 @@ until you remove it.
 
 **Conflicts.** `install` refuses an extension whose name, provider, files or
 model ID clash with one Gufo already has. `--replace-builtin` replaces the
-built-in extension of the same name, for example to test a newer version.
+built-in extension of the same name, for example to test a newer version. It
+refuses a built-in that other modules can depend on (one with exports, such as
+`qwen38_flash_next`): Gufo keeps that code for them, so a replacement would run
+the built-in copy. Compile such a replacement into Gufo instead.
 
 **Dependencies.** A module can build on an extension compiled into your Gufo,
 for example an EXL3 extension on the built-in `qwen38_flash_next`. It uses
@@ -91,6 +99,11 @@ once:
 | A source build | The build tree's `sdk`, or `<prefix>/lib/gufo/sdk` after installing, with the same system toolchain. |
 
 `GUFO_SDK_DIR` points Gufo at an SDK elsewhere.
+
+A module builds on the machine that runs it, so `-march=native` is safe there.
+Inside a Nix shell such as `nix develop`, `NIX_ENFORCE_NO_NATIVE=1` makes Nix's
+compiler wrapper drop it; the module build then warns at configure time. Unset
+the variable before `install` to build for your CPU.
 
 ### Where modules live
 

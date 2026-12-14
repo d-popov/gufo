@@ -802,6 +802,36 @@ bool DenseF16Case(const TypeCase& t, int M, int N, int K, int groups,
                t.type, dw, x16, y16, M, N, K, groups,
                DS41_V41_DENSE_X_HALF | DS41_V41_DENSE_OUT_HALF) == 0 &&
            half_out();
+    /* QROPE heads: the first 448 rows of each 512 rounded as above, the
+     * rope rows the floats. */
+    if (same && groups == 1 && M % 512 == 0) {
+      const std::size_t heads = n_out / 512;
+      std::vector<uint8_t> want_mix(heads * DS41_V41_QROPE_HEAD_BYTES);
+      for (std::size_t head = 0; head < heads; ++head)
+        for (int d = 0; d < 512; ++d) {
+          uint8_t* dst = want_mix.data() + head * DS41_V41_QROPE_HEAD_BYTES;
+          if (d < 448)
+            std::memcpy(dst + d * 2, &ref16[head * 512 + d], 2);
+          else
+            std::memcpy(dst + 896 + (d - 448) * 4, &ref[head * 512 + d], 4);
+        }
+      uint8_t* mix = nullptr;
+      (void)Alloc(&mix, want_mix.size());
+      const auto mix_out = [&]() {
+        std::vector<uint8_t> got_mix(want_mix.size());
+        (void)hipMemcpy(got_mix.data(), mix, got_mix.size(),
+                        hipMemcpyDeviceToHost);
+        return got_mix == want_mix;
+      };
+      same = ds41_v41_dense_f16(t.type, dw, dx, mix, M, N, K, groups,
+                                DS41_V41_DENSE_OUT_QROPE) == 0 &&
+             mix_out() &&
+             ds41_v41_dense_f16(
+                 t.type, dw, x16, mix, M, N, K, groups,
+                 DS41_V41_DENSE_X_HALF | DS41_V41_DENSE_OUT_QROPE) == 0 &&
+             mix_out();
+      (void)hipFree(mix);
+    }
     (void)hipFree(x16);
     (void)hipFree(y16);
     (void)hipFree(y);
@@ -1015,6 +1045,51 @@ bool RoutedF16Case(const TypeCase& t, int M, int K, int n_tokens, int n_experts,
   return e < 2e-3 && e16 < 2e-3;
 }
 
+/* Every Q2_S64 token width against its single-token columns, bit for bit:
+ * each width's kernel (2, 4, 5, 8, 10, 16, 20 columns, partial or exact)
+ * keeps the n = 1 reduction order. */
+bool Q2S64TokensCase(const TypeCase& t, int M, int K, std::mt19937& rng) {
+  const auto w =
+      RandomBlocks(t, static_cast<std::size_t>(M) * K / t.block_values, rng);
+  constexpr int kMax = static_cast<int>(DS41_V41_Q2S64_MAX_TOKENS);
+  std::normal_distribution<float> normal;
+  std::vector<float> x(static_cast<std::size_t>(kMax) * K);
+  for (auto& v : x)
+    v = normal(rng);
+  auto* dw = Device(w);
+  auto* dx = Device(x);
+  uint8_t* dq2 = nullptr;
+  float *yn = nullptr, *y1 = nullptr;
+  bool ok = dw && dx &&
+            Alloc(&dq2, static_cast<std::size_t>(M) * (K / 256) *
+                            DS41_V41_Q2S64_BLOCK_BYTES) == hipSuccess &&
+            Alloc(&yn, static_cast<std::size_t>(M) * kMax * 4) == hipSuccess &&
+            Alloc(&y1, static_cast<std::size_t>(M) * kMax * 4) == hipSuccess &&
+            ds41_v41_quantize_q2s64(t.type, dw, dq2, M, K) == 0;
+  for (int c = 0; ok && c < kMax; ++c)
+    ok =
+        ds41_v41_gemv_q2s64(dq2, dx + static_cast<std::size_t>(c) * K,
+                            y1 + static_cast<std::size_t>(c) * M, M, K, 1) == 0;
+  const auto one =
+      ok ? Host(y1, static_cast<std::size_t>(M) * kMax) : std::vector<float>{};
+  for (const int n : {2, 3, 4, 5, 7, 8, 10, 13, 16, 17, 20}) {
+    bool same = ok && ds41_v41_gemv_q2s64(dq2, dx, yn, M, K, n) == 0;
+    if (same) {
+      const auto got = Host(yn, static_cast<std::size_t>(M) * n);
+      same = std::memcmp(got.data(), one.data(), got.size() * 4) == 0;
+    }
+    std::printf("q2s64 tokens %-6s M=%d K=%d n=%d %s\n", t.name, M, K, n,
+                same ? "exact" : "DIFF");
+    ok = same && ok;
+  }
+  for (void* p :
+       {static_cast<void*>(dw), static_cast<void*>(dx), static_cast<void*>(dq2),
+        static_cast<void*>(yn), static_cast<void*>(y1)})
+    if (p)
+      (void)hipFree(p);
+  return ok;
+}
+
 // Tests Q2_S64 head quantization, bit-invariance across n = 1..10, Q4_M256
 // Markov W2 quantization, and top-128 exact target-head reranking.
 bool Q2S64MarkovQ4Case(const TypeCase& t, int M, int K, std::mt19937& rng) {
@@ -1178,6 +1253,7 @@ int main(int argc, char** argv) {
     if (t.type == 8 || t.type == 13 || t.type == 14) {
       ok = DenseF16Case(t, 256, 37, 1280, 1, rng) && ok;
       ok = DenseF16Case(t, 512, 300, 2304, 1, rng) && ok;
+      ok = DenseF16Case(t, 1024, 37, 512, 1, rng) && ok;
       ok = DenseF16Case(t, 256, 130, 512, 4, rng) && ok;
     }
     if (t.type == 8 || t.type == 13 || t.type == 14) {
@@ -1191,6 +1267,7 @@ int main(int argc, char** argv) {
       }
       ok = SwigluCase(t, 2304, 5120, rng) && ok;
       ok = Q2S64MarkovQ4Case(t, 1024, 5120, rng) && ok;
+      ok = Q2S64TokensCase(t, 300, 1280, rng) && ok;
     }
     if (t.type != 8 && t.type != 13 && t.type != 14) {
       ok = ExpertGemvCase(t, 2304, 5120, false, rng) && ok;
@@ -1220,6 +1297,9 @@ int main(int argc, char** argv) {
       }
     }
   }
+  ok = DenseF16Case(kQ4K, 256, 37, 1280, 1, rng) && ok;
+  ok = DenseF16Case(kQ4K, 512, 300, 2304, 1, rng) && ok;
+  ok = DenseF16Case(kQ4K, 256, 130, 512, 4, rng) && ok;
   for (const auto& t : kExpertOnlyTypes) {
     ok = MoeVecCase(t, 256, 1024, 1, 6, rng) && ok;
     ok = MoeVecCase(t, 128, 2304, 6, 1, rng) && ok;
@@ -1230,6 +1310,8 @@ int main(int argc, char** argv) {
       ok = ExpertTokensCase(t, 512, 2304, n, rng) && ok;
     for (const int n_experts : {16, 384})
       ok = RoutedF16Case(t, 512, 2304, 200, n_experts, 6, false, rng) && ok;
+    if (t.type == 10)
+      ok = RoutedF16Case(t, 256, 1024, 40, 64, 8, true, rng) && ok;
     ok = RoutedF16Case(t, 5120, 2304, 300, 384, 6, false, rng) && ok;
     ok = RoutedF16Case(t, 33, 256, 33, 16, 6, false, rng) && ok;
   }

@@ -100,10 +100,16 @@ inline WeightType SmallType(GgmlType type) {
 // The tier's tiled kernels compute whole column tiles; below this width the
 // matrix-vector kernels read each weight once per row and win outright.
 inline constexpr std::uint32_t kVecBatch = 8;
+/// Rows of a decode batch's fused HC mixer (HcMixQ8Fused's widest launch).
+inline constexpr std::uint32_t kFusedMixerRows = 12;
 /// Rows of one draft head projection: a batch drafts at most eight sessions.
 inline constexpr std::uint32_t kDraftHeadRows = 8;
-// Keep prompt arithmetic independent of chunk width. A scoped, per-thread
-// policy also lets the output head retain its existing logits-row arithmetic.
+// Keep prompt arithmetic independent of chunk width: every prefill pass, even
+// a resumed tail of a few rows, keeps the BF16 residual and the paired routed
+// expert tiles, so splitting a prompt at any row gives the rows of one whole
+// pass. Decode and verification batches keep their single-token arithmetic.
+// A scoped, per-thread policy also lets the output head retain its existing
+// logits-row arithmetic.
 inline thread_local bool prefill_phase = false;
 struct PrefillPhase {
   bool previous;
@@ -118,10 +124,11 @@ inline bool MatrixRows(std::uint32_t rows) {
 inline bool ExpertMatrixRows(std::uint32_t rows) {
   return prefill_phase || rows > 4 * kVecBatch;
 }
-/// Prefill passes wider than a vector batch take the fused projections and
-/// the paired routed expert tiles: they win from 9 rows up to the full chunk.
-/// Decode and verification batches keep their single-token arithmetic.
-inline bool WidePrefill(std::uint32_t rows) {
+/// Prefill passes wider than a vector batch take the fused projections: they
+/// round like the separate projections and win from 9 rows up, while a
+/// shorter pass (a resumed tail) reads Q8_0 weights faster through the
+/// separate ones.
+inline bool WideProjections(std::uint32_t rows) {
   return prefill_phase && rows > kVecBatch;
 }
 
@@ -139,8 +146,16 @@ inline constexpr std::uint32_t kAttnSplits = 8;
 [[nodiscard]] inline bool DenseQ8OrHalf(const DeviceTensor& w) noexcept {
   return w.type == GgmlType::kQ8_0 || w.f16_projection;
 }
+/// A BF16 projection with a 12.25-bit copy (DeviceTensor::c12) is read from
+/// the copy: fewer bytes per tile, the same F16 values and results.
 [[nodiscard]] inline DenseWeights WeightsOf(const DeviceTensor& w) noexcept {
-  return w.f16_projection ? DenseWeights::kF16 : DenseWeights::kQ8_0;
+  if (!w.f16_projection)
+    return DenseWeights::kQ8_0;
+  return w.c12 != nullptr ? DenseWeights::kC12 : DenseWeights::kF16;
+}
+/// The weight rows WeightsOf(w) names.
+[[nodiscard]] inline const void* DenseRowsOf(const DeviceTensor& w) noexcept {
+  return WeightsOf(w) == DenseWeights::kC12 ? w.c12 : w.data;
 }
 
 /// Wide dense Q8_0 projections take the F16 WMMA GEMM (F16 activation
@@ -177,6 +192,10 @@ inline std::size_t RoutedTileCapacity(std::size_t slots, const Config& c) {
 /// Address space reserved per row of the widest pass for its scratch set
 /// (about 0.35 MiB per row today, plus 2 MiB alignment per buffer).
 inline constexpr std::size_t kArenaRowBytesBound = std::size_t{1} << 20;
+/// Rows between the widths of the wide scratch sets. Creating pages costs
+/// the driver about 11 ms per GiB, and a step of rows about 0.28 GiB: a pass
+/// maps at most a step more than its rows need.
+inline constexpr std::uint32_t kWideSetStep = 1024;
 
 // Decode weight prefetch (Executor::Prefetch), ROCm 10.1, Flash-Next UD-Q4:
 // 12 MiB of each attention output projection (16.5 MiB) during the
@@ -187,6 +206,9 @@ inline constexpr std::size_t kArenaRowBytesBound = std::size_t{1} << 20;
 inline constexpr std::size_t kPrefetchOutputBytes = std::size_t{12} << 20;
 inline constexpr std::size_t kPrefetchMixerBytes = std::size_t{4} << 20;
 inline constexpr std::uint32_t kPrefetchBlocks = 16;
+inline constexpr std::size_t kStepPrefetchMixerBytes = std::size_t{8} << 20;
+inline constexpr std::size_t kStepPrefetchInputBytes = std::size_t{16} << 20;
+inline constexpr std::uint32_t kStepPrefetchBlocks = 80;
 /// Head of the next projection that a fused decode mixer's idle blocks load
 /// into the cache once its down tiles are done (HcFusedMix::next).
 /// 512 KiB and 2 MiB measured the same, 3 MiB slower.

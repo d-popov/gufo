@@ -73,6 +73,7 @@ server::ServeServerConfig ServerOf(const GufoCliServeServer& options) {
 server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
   server::TextServeConfig text;
   text.model = Native(options.model);
+  text.lora = TextLoraOf(options.lora);
   text.vision_model_path = Native(options.vision_model_path);
   text.served_model_names =
       Strings(options.served_model_names, options.served_model_name_count);
@@ -121,6 +122,18 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
       Strings(options.session_classes, options.session_class_count);
   text.context_supplied = options.max_context.set;
   Set(options.peek_sessions, &text.peek_sessions);
+  Set(options.tp_world_size, &text.tp_world_size);
+  Set(options.tp_rank, &text.tp_rank);
+  text.tp_bind = Native(options.tp_bind);
+  text.tp_peer = Native(options.tp_peer);
+  text.tp_token_file = PathOf(options.tp_token_file);
+  if (options.tp_transport.len != 0)
+    text.tp_transport = Native(options.tp_transport);
+  text.tp_rdma_device = Native(options.tp_rdma_device);
+  Set(options.tp_rdma_port, &text.tp_rdma_port);
+  if (options.tp_gid_index.set)
+    text.tp_gid_index = static_cast<std::uint32_t>(options.tp_gid_index.value);
+  text.tp_options_given = options.tp_options_given;
   // As `gufo --version` prints it; CMake defines both for this target.
   text.served_version = GUFO_RELEASE_VERSION " (" GUFO_REVISION ")";
   return text;
@@ -150,6 +163,7 @@ server::ImageServeConfig ImageOf(const GufoCliServeImage& options) {
          std::span(options.lora_defaults, options.lora_default_count))
       image.loras.defaults.push_back({Native(lora.name), lora.scale});
   }
+  Set(options.steps_default, &image.steps_default);
   return image;
 }
 
@@ -199,6 +213,22 @@ server::RerankServeConfig RerankOf(const GufoCliServeRerank& options) {
   return rerank;
 }
 
+server::MediaServeConfig MediaOf(const GufoCliServeMedia& options) {
+  server::MediaServeConfig media;
+  const std::string_view modality = View(options.modality);
+  media.capability = modality == "frame-postprocess"
+                         ? server::MediaCapability::kFramePostprocess
+                     : modality == "object-generation"
+                         ? server::MediaCapability::kObjectGeneration
+                         : server::MediaCapability::kAudioGeneration;
+  media.model = PathOf(options.model);
+  Set(options.root, &media.root);
+  Set(options.ttl_seconds, &media.ttl_seconds);
+  media.served_model_names =
+      Strings(options.served_model_names, options.served_model_name_count);
+  return media;
+}
+
 server::ServeModalityConfig ModalityOf(const GufoCliServeRequest& request) {
   if (request.video != nullptr)
     return VideoOf(*request.video);
@@ -212,6 +242,8 @@ server::ServeModalityConfig ModalityOf(const GufoCliServeRequest& request) {
     return DecisionOf(*request.decision);
   if (request.rerank != nullptr)
     return RerankOf(*request.rerank);
+  if (request.media != nullptr)
+    return MediaOf(*request.media);
   return TextOf(*request.llm);
 }
 

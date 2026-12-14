@@ -120,7 +120,7 @@ typedef struct GufoCliTranscribeRequest {
   GufoCliBytes language;
   GufoCliBytes prompt;
   GufoCliBytes format;
-  uint64_t max_tokens;
+  GufoCliUnsigned max_tokens;
   uint64_t context;
   uint64_t repeat;
   uint64_t warmup;
@@ -221,8 +221,23 @@ typedef struct GufoCliServeServer {
 /* `gufo serve llm` (`TextServeConfig`). Without
    `max_pending_requests_per_client`, the host uses `max_pending_requests`;
    `cache_ram` is already checked: `off` or a byte count. */
+/* `kind`: 0 LoRA, 1 steering ablation, 2 steering addition
+   (`ext::TextAdapterKind`). */
+typedef struct GufoCliLoraFile {
+  GufoCliBytes path;
+  float scale;
+  uint8_t kind;
+} GufoCliLoraFile;
+
+typedef struct GufoCliLora {
+  const GufoCliLoraFile* files;
+  size_t count;
+  bool init_without_apply;
+} GufoCliLora;
+
 typedef struct GufoCliServeLlm {
   GufoCliBytes model;
+  GufoCliLora lora;
   GufoCliBytes vision_model_path;
   const GufoCliBytes* served_model_names;
   size_t served_model_name_count;
@@ -259,6 +274,18 @@ typedef struct GufoCliServeLlm {
   bool log_progress;
   GufoCliBytes trace_path;
   GufoCliUnsigned peek_sessions;
+  GufoCliUnsigned tp_world_size;
+  GufoCliUnsigned tp_rank;
+  GufoCliBytes tp_bind;
+  GufoCliBytes tp_peer;
+  GufoCliBytes tp_token_file;
+  GufoCliBytes tp_transport;
+  GufoCliBytes tp_rdma_device;
+  GufoCliUnsigned tp_rdma_port;
+  GufoCliUnsigned tp_gid_index;
+  /* Any --tp-* option other than --tp-world-size was given, even with its
+     default value. */
+  bool tp_options_given;
 } GufoCliServeLlm;
 
 /* `gufo serve video`; without `manifest`, the pinned source manifest. */
@@ -286,6 +313,7 @@ typedef struct GufoCliServeImage {
   size_t lora_count;
   const GufoCliServeLoraDefault* lora_defaults;
   size_t lora_default_count;
+  GufoCliUnsigned steps_default;
 } GufoCliServeImage;
 
 /* `gufo serve tts` (`tts`) or `asr`. `voices` are in command-line order;
@@ -326,6 +354,17 @@ typedef struct GufoCliServeRerank {
   size_t served_model_name_count;
 } GufoCliServeRerank;
 
+/* An experimental media modality: `modality` is the subcommand,
+   "audio-generation", "frame-postprocess" or "object-generation". */
+typedef struct GufoCliServeMedia {
+  GufoCliBytes modality;
+  GufoCliBytes model;
+  GufoCliString root;
+  GufoCliUnsigned ttl_seconds;
+  const GufoCliBytes* served_model_names;
+  size_t served_model_name_count;
+} GufoCliServeMedia;
+
 /* The parsed `gufo serve` command line: exactly one modality is non-null.
    `provider_options` were declared for `provider_command`, which is empty
    for video. */
@@ -341,6 +380,7 @@ typedef struct GufoCliServeRequest {
   const GufoCliServeEmbedding* embedding;
   const GufoCliServeDecision* decision;
   const GufoCliServeRerank* rerank;
+  const GufoCliServeMedia* media;
 } GufoCliServeRequest;
 /* Validates the request, loads the model and serves until shutdown, over
    the registry the command opened; sets `print_usage` when the usage
@@ -369,6 +409,7 @@ typedef struct GufoCliDraft {
 typedef struct GufoCliTextRequest {
   GufoCliBytes model;
   GufoCliUnsigned max_context;
+  GufoCliLora lora;
   GufoCliBytes mmproj;
   const GufoCliBytes* images;
   size_t image_count;
@@ -405,6 +446,7 @@ typedef struct GufoCliSizes {
 /* `gufo bench` (`BenchCommandLine`). */
 typedef struct GufoCliBenchRequest {
   GufoCliBytes model;
+  GufoCliLora lora;
   GufoCliSizes n_prompt;
   GufoCliSizes n_gen;
   GufoCliSizes n_depth;

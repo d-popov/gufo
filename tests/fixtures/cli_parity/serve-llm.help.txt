@@ -43,7 +43,7 @@ Speculative:
       --dflash-model <PATH>    Path to the DFlash2 drafter
       --draft-policy <POLICY>  Deprecated and ignored: each model sets its draft length
       --dspark-model <PATH>    Path to DeepSeek V4.1 Flash DSpark draft GGUF file
-      --mtp-model <PATH>       Path to the MTP draft GGUF (Qwen3.8-Flash-Next: mtp-...-shared-*.gguf). For Qwen4-35B-A3B with embedded MTP weights, pass the same GGUF as --model (the first shard if split).
+      --mtp-model <PATH>       Path to the MTP draft GGUF (Qwen3.8-Flash-Next: mtp-...-shared-*.gguf). Omit it when the --model GGUF carries its own MTP block, as Qwen4-35B-A3B does: the model then drafts from itself.
   -d, --draft-tokens <N>       Deprecated and ignored: each model sets its draft length
       --min-draft-tokens <N>   Deprecated and ignored: each model sets its draft length
 
@@ -70,6 +70,24 @@ Logging:
       --peek-sessions <N>  Keep the last N finished requests, and show running and queued ones, with their prompt tail and generated text in memory for administrator keys (GET /v1/admin/sessions); 0 disables it (default: 0)
       --log-level <LEVEL>  Log verbosity: error, warn, info or debug (default: info)
   -v, --verbose            Shorthand for --log-level=debug
+
+Tensor Parallel (TP=2):
+      --tp-world-size <N>      Hosts that split the model's weights: 1, or 2 for a TP=2 pair (Flash-Next; default: 1)
+      --tp-rank <N>            This host's rank: 0 serves HTTP, 1 runs rank 0's model calls and serves nothing (default: 0)
+      --tp-bind <ADDR:PORT>    Rank 0: address to accept rank 1 on, using PORT to PORT+2
+      --tp-peer <HOST:PORT>    Rank 1: rank 0's --tp-bind
+      --tp-token-file <PATH>   File holding the pair's shared secret, 32 to 4096 random bytes; both ranks read the same contents. It must belong to the serving user and be private to it (mode 0600 or 0400)
+      --tp-transport <MODE>    How the pair's control and cache connections carry frames: tcp or rdma (default: tcp)
+      --tp-rdma-device <NAME>  RDMA device of the tensor exchanges (required with --tp-world-size 2)
+      --tp-rdma-port <N>       RDMA device port (default: 1)
+      --tp-gid-index <N>       RDMA GID index (default: 0 on InfiniBand, the port's RoCE v2 GID on RoCE)
+
+Text adapters:
+      --lora <PATH>                     Register text GGUF adapters at scale 1, in CSV order
+      --lora-scaled <PATH:SCALE>        Register text GGUF adapters at their scales, in CSV order
+      --steering-ablation <PATH:SCALE>  Register control-vector GGUFs that remove each layer's direction from its residual writes, in CSV order
+      --steering-addition <PATH:SCALE>  Register control-vector GGUFs added to each layer's output write, in CSV order
+      --lora-init-without-apply         Register adapters with all default scales zero
 
 Server:
   -i, --host <IP>              Bind address

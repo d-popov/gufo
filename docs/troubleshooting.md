@@ -7,7 +7,7 @@ the common failures, and what to include in a bug report.
 
 ```sh
 gufo diagnose
-gufo diagnose --section gpu        # platform, gpu, npu, inventory or extensions
+gufo diagnose --section gpu        # platform, gpu, npu, rdma, inventory or extensions
 gufo diagnose --json               # for scripts and bug reports
 ```
 
@@ -18,6 +18,11 @@ can't see the state of a server that is already running; use `/health` and
 
 ## The GPU isn't found
 
+- With a second AMD GPU in the machine — an eGPU dock or a discrete card — HIP
+  numbers its devices in ROCr topology order, so the RDNA 3.5 APU is not
+  necessarily device 0, and inference opens device 0. `gufo diagnose` prints
+  `hipDeviceIndex` and warns when it is not 0; run with
+  `ROCR_VISIBLE_DEVICES=<index>`.
 - Your user must be in the `video` and `render` groups; log out and back in
   after adding them. Check with `id` and `ls -l /dev/kfd /dev/dri/renderD*`.
 - In rootless Podman, `--group-add keep-groups` needs the `crun` runtime.

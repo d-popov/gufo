@@ -21,6 +21,7 @@
 #include "src/serving/embed/rerank_service.hpp"
 #include "src/serving/launch/serve_launch_context.hpp"
 #include "src/serving/launch/serve_process.hpp"
+#include "src/serving/media/media_service.hpp"
 #include "src/serving/text/inference_backend.hpp"
 #include "src/serving/vision/image_service.hpp"
 #include "src/serving/vision/video_jobs/cpp/video_jobs.hpp"
@@ -56,6 +57,10 @@ std::optional<ServeResult> Launch(ServeLaunchContext& context,
 std::optional<ServeResult> Launch(ServeLaunchContext& context,
                                   RerankServeConfig& config) {
   return LaunchRerankServer(context, config);
+}
+std::optional<ServeResult> Launch(ServeLaunchContext& context,
+                                  MediaServeConfig& config) {
+  return LaunchMediaServer(context, config);
 }
 
 }  // namespace
@@ -177,7 +182,7 @@ ServeResult ServeLaunchContext::Serve() {
               },
       },
       services_.images, services_.embeddings, services_.decisions,
-      services_.rerank);
+      services_.rerank, services_.media);
   std::string err;
   if (!server.start(&err)) {
     std::cerr << "Error starting HTTP server: " << err << "\n";
@@ -192,6 +197,21 @@ ServeResult ServeLaunchContext::Serve() {
       ::_exit(kDeviceLostExitStatus);
     }
   };
+  // Once the server started, however serving ends (a device loss exits
+  // first), no pair watch outlives it or holds the backend as it goes. Only
+  // a server that stopped normally makes a TP rank 0 tell rank 1 it stopped,
+  // so rank 1 exits cleanly; a server that failed to start or threw, or a
+  // signal before it serves (the default action then), sends no goodbye, and
+  // rank 1 exits as for a lost peer.
+  struct EndTpPair {
+    ServeServices& services;
+    bool stopped{false};
+    ~EndTpPair() {
+      services.tp_watch = {};
+      if (stopped && services.backend != nullptr)
+        services.backend->end_tp_pair();
+    }
+  } end_tp_pair{services_};
   try {
     server.run(/*handle_signals=*/true);
   } catch (...) {
@@ -199,6 +219,7 @@ ServeResult ServeLaunchContext::Serve() {
     throw;
   }
   exit_if_device_lost();
+  end_tp_pair.stopped = true;
   return ServeResult{.exit_code = 0};
 }
 
