@@ -82,21 +82,27 @@ serving history. Session-tool checklists are not the persistent plan.
 
 ## 4. One configuration system, not more launcher variants
 
-- [ ] Specify one versioned configuration store: model artifacts and immutable
-  identities, named launch profiles, binary, context, sessions, speculative
-  mode, cache budget, device and endpoint. Resolve secret references locally;
-  never return API keys to browsers or place them in command arguments.
+- [x] Versioned store: `profiles.json` beside the management configuration holds
+  named profiles (build, model files, speculative mode, session classes, scheduler
+  limits, port, speech servers); the shared launch environment is the `runtime`
+  section. Keys stay in the key directory; the browser never receives them.
+  See [monitor README](../../tools/monitor/README.md#models-and-serving).
 - [ ] Separate backend process ownership from profile/session names. Decide
   between explicit per-model endpoints and one routing front door before
   implementing shared discovery. Do not equate session classes with loading
-  different model weights in one engine.
-- [ ] Implement authenticated admin-only profile CRUD and explicit start/stop
-  controls. Show loading, ready, failed and stopped states from real processes;
-  include memory admission and failures. No implicit model startup on page load.
+  different model weights in one engine. Profiles that share a port are
+  alternatives and stop each other; different ports can run together.
+- [x] Authenticated, local admin-only profile create, edit, copy and delete with
+  explicit start/stop from real systemd state. No implicit startup on page load.
+  Memory admission is not checked by the page.
 - [ ] Extend the monitor to discover and display all configured backends with
-  model-qualified metrics, requests and logs, including unavailable models.
-- [ ] Migrate existing desktop launchers to named profiles while preserving
-  keys, ports, logs and close-to-stop behaviour. Keep only the intended icons.
+  model-qualified metrics, requests and logs, including unavailable models. It
+  still takes one `--gufo` URL and follows one log file (`gufo-llm.log`).
+- [x] Migrated the desktop launchers (Flash-Next, light, Swift 27B, Inkling,
+  Qwen4, speech) to profiles. One `Gufo` icon opens the Models page; the old
+  launchers and units are in `~/.local/share/gufo-old-launchers`. Not carried
+  over: close-to-stop (systemd stops a profile from the page) and the
+  Flash-Next plus Inkling two-process container.
 
 ## 5. Template review and editor with configuration work
 

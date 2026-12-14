@@ -21,3 +21,12 @@
   background: var(--panel);
   border-radius: var(--radius-sm);
 }
+.management .profile-actions { flex-wrap: wrap; }
+.management .profile-form { max-width: 960px; margin-top: 16px; }
+.management .field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; border: 0; padding: 0; margin: 0 0 12px; }
+.management .field-grid legend { padding: 0; margin-bottom: 8px; font-weight: 600; }
+.management .field-grid label { display: flex; flex-direction: column; gap: 4px; }
+.management .field-grid label.wide, .management .field-grid .wide { grid-column: 1 / -1; }
+.management .field-grid input, .management .field-grid select, .management .field-grid textarea { font: inherit; }
+.management .field-grid textarea, .management #p-model, .management #p-draft, .management #p-mmproj { font-family: monospace; }
+.management .speech-row { display: grid; grid-template-columns: 6rem 8rem 1fr; gap: 8px; margin-bottom: 8px; }

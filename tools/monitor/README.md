@@ -333,29 +333,66 @@ requests through the public host or a forwarding proxy are rejected.
 ```json
 {
   "gufo_command": ["/usr/local/bin/gufo"],
-  "profiles": [
-    {"id": "qwen4", "label": "Qwen4", "unit": "gufo-qwen4.service"},
-    {"id": "inkling", "label": "Inkling", "unit": "gufo-inkling.service"}
-  ]
+  "runtime": {
+    "podman": "/usr/bin/podman",
+    "storage_root": "/data/podman/storage",
+    "tmp_dir": "/data/tmp",
+    "image": "localhost/gufo-build",
+    "repo": "/src/gufo",
+    "rocm": "/home/me/rocm/install",
+    "keys_dir": "/home/me/.config/gufo/keys",
+    "model_roots": ["/data/llm"],
+    "log_dir": "/home/me/.local/state/gufo",
+    "binaries": {"local": "/src/gufo/build/release/gufo", "merged": "/src/gufo/build/release-merge/gufo"}
+  }
 }
 ```
 
 `gufo_command` is a trusted local argument vector beginning with an absolute
 executable path. It can be a container command prefix. The monitor appends
 `model list --json` or `model install ID`; it does not accept a repository URL,
-shell command, launch argument, or unit name from the browser. The catalog
-shows Gufo's model store, not other tools' caches. Set `GUFO_MODELS_DIR` on
-the command's environment to choose where Gufo stores downloads. A model
-installed from the catalog is available to profiles but is not started
-automatically.
+shell command or launch argument from the browser. The catalog shows Gufo's
+model store, not other tools' caches. Set `GUFO_MODELS_DIR` on the command's
+environment to choose where Gufo stores downloads. A model installed from the
+catalog is available to profiles but is not started automatically.
 
-Profiles are existing systemd user services owned by the account running the
-monitor. Configure them to use the same inference endpoint (`--gufo`) and to
-open their own model with the desired session classes and API keys. Starting a
-different profile first stops any running profile in this list. It never stops
-an external server. After systemd starts a profile, the **Serving** section
-reports actual readiness and context limits from Gufo, separately from the
-service state.
+`runtime` is the trusted launch environment every profile shares: the
+container image, the mounted source tree, ROCm and API-key directory (all
+read-only), the model roots, the Gufo builds a profile may choose from, the
+log directory and, optionally, the `podman` path and storage, `runroot`,
+`tmp_dir` and `unit_dir` (default `~/.config/systemd/user`). `profiles_file`
+(default `profiles.json` beside the configuration) holds the profiles the page
+saves; do not edit it while the monitor runs.
+
+A **serving profile** replaces a launcher script. On the Models page, **New
+profile**, **Edit** and **Copy** set:
+
+- the Gufo build, the model file, an optional vision projector, the
+  speculative mode (`mtp`, `dflash2`, `dspark`) and its draft model;
+- the port and the sessions: either session classes
+  (`NAME=COUNTxCONTEXT`, one per line) or a session count and context;
+- the RAM cache, request queue limits, the number of finished requests kept
+  for the admin's request content, and further Gufo flags (the flags the
+  fields own, `--trace` and `--cache-disk` are refused);
+- or, for a **speech** profile, up to four `gufo serve asr` and `gufo serve tts`
+  servers with their ports and model directories, run in one container.
+
+Model files and directories are offered from the model roots; every path
+must resolve under a model root, so the browser never supplies a command line.
+Each profile row shows the exact `podman run` command and its log file.
+
+Saving a profile writes `gufo-ID.service` into `unit_dir` (a file that
+gufo-monitor did not generate is never overwritten) and reloads systemd. A
+running profile picks up changes when it is next started. **Start** checks the
+profile's files first, then stops any running profile that publishes one of the
+same ports (a speech profile does not stop a text profile), then starts the
+unit. It never stops an external server. Delete is allowed only for a stopped
+profile and removes its unit. Text profiles log to `gufo-llm.log` and speech
+profiles to `gufo-speech.log` in `log_dir`; the previous run is kept as `.1`.
+After systemd starts a profile, the **Serving** section reports actual
+readiness and context limits from Gufo, separately from the service state.
+Memory is not reserved by the page: Gufo itself refuses requests when too
+little RAM is free, so start only combinations that fit.
 
 Downloads run in the background. You can follow their output or cancel a
 download from the job list. Job history is kept until the monitor restarts.

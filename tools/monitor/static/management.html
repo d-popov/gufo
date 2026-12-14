@@ -33,14 +33,52 @@
             <tbody id="loaded-rows"></tbody>
           </table>
         </div>
-        <h3 id="profiles-heading">Configured service profiles</h3>
-        <p id="profiles-empty" class="muted">No local service profiles are configured.</p>
+        <h3 id="profiles-heading">Serving profiles</h3>
+        <p>A profile is everything a launcher script used to hard-code. Starting one stops any other profile that uses the same port. Saving a profile writes its systemd unit; a running profile picks up changes when restarted.</p>
+        <p id="profiles-empty" class="muted">No serving profiles yet. Choose New profile.</p>
         <div id="profiles-table" class="table-wrap" role="region" aria-labelledby="profiles-heading" tabindex="0" hidden>
           <table class="data" aria-labelledby="profiles-heading">
-            <thead><tr><th scope="col">Profile</th><th scope="col">Service state</th><th scope="col">Actions</th></tr></thead>
+            <thead><tr><th scope="col">Profile</th><th scope="col">Models</th><th scope="col">Ports</th><th scope="col">Service state</th><th scope="col">Actions</th></tr></thead>
             <tbody id="profiles-rows"></tbody>
           </table>
         </div>
+        <p><button type="button" id="profile-new" class="secondary">New profile</button></p>
+        <form id="profile-form" class="profile-form" hidden autocomplete="off">
+          <h3 id="profile-form-title">New profile</h3>
+          <div class="field-grid">
+            <label>ID <input id="p-id" required pattern="[a-z0-9]([a-z0-9\-]{0,38}[a-z0-9])?" maxlength="40" placeholder="qwen4"></label>
+            <label>Name <input id="p-label" required maxlength="120" placeholder="Qwen4 35B-A3B"></label>
+            <label>Kind <select id="p-kind"><option value="llm">Text model (gufo serve llm)</option><option value="speech">Speech servers (asr, tts)</option></select></label>
+            <label>Gufo build <select id="p-binary"></select></label>
+            <label>Memory limit in GiB (optional; the container is stopped by the kernel above it) <input id="p-memory" type="number" min="1" max="1024"></label>
+            <label class="wide">Disabled reason (when set, Start is refused) <input id="p-disabled" maxlength="300" placeholder="empty = can start"></label>
+          </div>
+          <fieldset id="llm-fields" class="field-grid">
+            <legend>Text model</legend>
+            <label class="wide">Model file <input id="p-model" list="model-files" placeholder="/…/model.gguf"></label>
+            <label class="wide">Vision projector (optional) <input id="p-mmproj" list="model-files"></label>
+            <label>Speculative decoding <select id="p-speculative"><option value="none">off</option><option value="mtp">mtp</option><option value="dflash2">dflash2</option><option value="dspark">dspark</option></select></label>
+            <label class="wide">Draft model (mtp: leave empty when the model embeds it) <input id="p-draft" list="model-files"></label>
+            <label>Port <input id="p-port" type="number" min="1024" max="65535" value="1234"></label>
+            <label class="wide">Session classes, one per line as NAME=COUNTxCONTEXT <textarea id="p-classes" rows="3" spellcheck="false" placeholder="qwen4-35b-a3b=2x372736"></textarea></label>
+            <label>Sessions (without classes) <input id="p-sessions" type="number" min="1"></label>
+            <label>Context per session <input id="p-context" type="number" min="256"></label>
+            <label>RAM cache bytes, or off <input id="p-cache" placeholder="automatic"></label>
+            <label>Max pending requests <input id="p-pending" type="number" min="0"></label>
+            <label>Max pending per client <input id="p-per-client" type="number" min="0"></label>
+            <label>Keep last N requests for admin <input id="p-peek" type="number" min="0"></label>
+            <label class="wide">Extra Gufo flags (for example --think off) <input id="p-extra" spellcheck="false"></label>
+          </fieldset>
+          <fieldset id="speech-fields" class="field-grid" hidden>
+            <legend>Speech servers (one container)</legend>
+            <div id="speech-rows" class="wide"></div>
+          </fieldset>
+          <p id="profile-note" class="muted"></p>
+          <p id="profile-error" class="form-error" role="alert"></p>
+          <p class="profile-actions"><button type="submit" id="profile-save">Save profile</button> <button type="button" id="profile-cancel" class="secondary">Cancel</button></p>
+          <datalist id="model-files"></datalist>
+          <datalist id="model-dirs"></datalist>
+        </form>
       </section>
       <section aria-labelledby="jobs-heading">
         <h2 id="jobs-heading">Jobs</h2>

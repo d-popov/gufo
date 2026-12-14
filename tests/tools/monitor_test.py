@@ -412,7 +412,9 @@ class MonitorHttpTest(unittest.TestCase):
             config = root / "management.json"
             config.write_text(json.dumps({
                 "gufo_command": [sys.executable, "-c", command, str(installed), json.dumps(catalog)],
-                "profiles": [],
+                "runtime": {"image": "gufo-test", "repo": str(root), "rocm": str(root), "keys_dir": str(root),
+                            "model_roots": [str(root)], "log_dir": str(root / "logs"),
+                            "unit_dir": str(root / "units"), "binaries": {"local": str(root / "gufo")}},
             }))
             self.assertEqual(self.request("GET", endpoint, headers)[0].status, 404)
             manager = manager_module.Management(config)

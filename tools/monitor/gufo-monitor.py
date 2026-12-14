@@ -2560,12 +2560,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if origin is not None and origin != "http://" + self.headers["Host"]:
                 return self._error(403, "origin not allowed")
             body = self._read_json()
-            if body is None or body.keys() != {"action", "target"} or not all(
-                    isinstance(value, str) for value in body.values()):
-                return self._error(400, "expected action and target strings")
+            errors = management_module().ManagementError
             try:
+                if isinstance(body, dict) and body.keys() == {"action", "profile"} and body["action"] == "save":
+                    return self._json(200, json.dumps(manager.save_profile(body["profile"])).encode())
+                if isinstance(body, dict) and body.get("action") == "delete" and body.keys() == {"action", "target"} \
+                        and isinstance(body["target"], str):
+                    manager.delete_profile(body["target"])
+                    return self._json(200, b"{}")
+                if body is None or body.keys() != {"action", "target"} or not all(
+                        isinstance(value, str) for value in body.values()):
+                    return self._error(400, "expected action and target strings")
                 job = manager.submit(body["action"], body["target"])
-            except management_module().ManagementError as error:
+            except errors as error:
                 return self._error(error.status, error.message)
             return self._json(202, json.dumps({"id": job}).encode())
 

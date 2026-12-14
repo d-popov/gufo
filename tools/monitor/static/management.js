@@ -5,7 +5,7 @@
   const endpoint = '/api/admin/management';
   const rowsByView = new Map(['loaded', 'profiles', 'jobs', 'catalog'].map((name) => [name, new Map()]));
   const cancellationRequests = new Set();
-  const actionNames = { start: 'Start', stop: 'Stop', install: 'Install', cancel: 'Cancel' };
+  const actionNames = { start: 'Start', stop: 'Stop', install: 'Install', cancel: 'Cancel', save: 'Save', delete: 'Delete' };
   const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
   const pending = ({ state }) => state === 'queued' || state === 'running';
   const running = ({ state }) => ['active', 'reloading', 'refreshing'].includes(state);
@@ -70,25 +70,260 @@
     };
   }
 
+  const basename = (path) => String(path ?? '').split('/').pop();
+
+  function localButton(container, label, handler, classes = 'secondary') {
+    const button = document.createElement('button');
+    button.className = classes;
+    button.type = 'button';
+    text(button, label);
+    button.addEventListener('click', handler);
+    container.append(button);
+    return button;
+  }
+
+  function profileSummary(profile) {
+    if (profile.kind === 'speech') {
+      return profile.services.map((service) => `${service.mode} ${basename(service.model)}`).join(', ');
+    }
+    const sessions = profile.session_classes.length
+      ? profile.session_classes.map((row) => `${row.count} × ${number.format(row.context)}`).join(' + ')
+      : profile.sessions ? `${profile.sessions} × ${number.format(profile.context ?? 0)}` : 'default sessions';
+    const draft = profile.speculative === 'none' ? '' : `, ${profile.speculative}`;
+    const companion = profile.companion ? ` + ${basename(profile.companion.model)} (port ${profile.companion.port})` : '';
+    return `${basename(profile.model)}${draft}; ${sessions}${companion}`;
+  }
+
   function profileRow(row, { id }) {
     const label = cell(row, 'wrap');
+    const name = document.createElement('strong');
+    const identifier = document.createElement('span');
+    identifier.className = 'muted model-id';
+    const details = document.createElement('details');
+    details.className = 'job-details';
+    const summary = document.createElement('summary');
+    text(summary, 'Command');
+    const command = document.createElement('pre');
+    command.tabIndex = 0;
+    details.append(summary, command);
+    label.append(name, document.createElement('br'), identifier, details);
+    const models = cell(row, 'wrap');
+    const ports = cell(row);
     const state = cell(row);
     const actions = document.createElement('div');
     actions.className = 'profile-actions';
     cell(row).append(actions);
     const start = control(actions, 'start', id);
     const stop = control(actions, 'stop', id, 'secondary danger');
-    return (profile, { enabled, activeProfile }) => {
-      const name = profile.label || id;
-      const other = activeProfile && activeProfile.id !== id && (activeProfile.label || activeProfile.id);
-      text(label, name);
+    let current;
+    localButton(actions, 'Edit', () => openEditor(current));
+    localButton(actions, 'Copy', () => openEditor({ ...current, id: '', label: `${current.label} copy` }, true));
+    const remove = control(actions, 'delete', id, 'secondary danger');
+    return (profile, { enabled, profiles }) => {
+      current = profile;
+      const title = profile.label || id;
+      const overlap = (other) => other.id !== id && running(other) && other.ports.some((port) => profile.ports.includes(port));
+      const other = profiles.find(overlap);
+      text(name, title);
+      text(identifier, `${profile.id} · ${profile.unit}${profile.disabled_reason ? ` · DISABLED: ${profile.disabled_reason}` : ''}`);
+      text(command, `${profile.command}\n\nLog: ${profile.log}`);
+      text(models, profileSummary(profile));
+      text(ports, profile.ports.join(', '));
       text(state, profile.state);
-      start(other ? 'Switch to' : 'Start', name, enabled && ['inactive', 'failed'].includes(profile.state),
-        `${other ? `Switch from ${other} to ${name}` : `Start ${name}`}? ` +
-        'Starting replaces any other running managed profile and may interrupt in-flight requests.');
-      stop('Stop', name, enabled && running(profile),
-        `Stop ${name}? This will take the profile offline and may interrupt in-flight requests.`);
+      const stopped = ['inactive', 'failed'].includes(profile.state);
+      start(other ? 'Switch to' : 'Start', title, enabled && stopped && !profile.disabled_reason,
+        `${other ? `Switch from ${other.label || other.id} to ${title}` : `Start ${title}`}? ` +
+        'Starting replaces any running profile on the same port and may interrupt in-flight requests.');
+      stop('Stop', title, enabled && running(profile),
+        `Stop ${title}? This will take the profile offline and may interrupt in-flight requests.`);
+      remove('Delete', title, enabled && stopped, `Delete the profile ${title}? Its systemd unit is removed.`);
     };
+  }
+
+  // ---------------------------------------------------------------- profile editor
+  const speechSlots = [];
+  let editingId = null;
+
+  function buildEditor() {
+    for (let index = 0; index < 4; index++) {
+      const row = document.createElement('div');
+      row.className = 'speech-row';
+      const mode = document.createElement('select');
+      mode.setAttribute('aria-label', `Speech server ${index + 1} type`);
+      for (const value of ['asr', 'tts']) mode.append(new Option(value, value));
+      const port = document.createElement('input');
+      port.type = 'number';
+      port.min = '1024';
+      port.max = '65535';
+      port.placeholder = 'port';
+      port.setAttribute('aria-label', `Speech server ${index + 1} port`);
+      const model = document.createElement('input');
+      model.setAttribute('list', 'model-dirs');
+      model.placeholder = 'model directory (empty = unused)';
+      model.setAttribute('aria-label', `Speech server ${index + 1} model directory`);
+      row.append(mode, port, model);
+      $('speech-rows').append(row);
+      speechSlots.push({ mode, port, model });
+    }
+    // The companion form is the text-model form again, one more `gufo serve llm` in the same container.
+    const toggle = document.createElement('label');
+    toggle.id = 'companion-toggle';
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.id = 'c-enabled';
+    toggle.append(check, ' Also start a second model in this container (it loads after the first is listening)');
+    const clone = $('llm-fields').cloneNode(true);
+    clone.id = 'companion-fields';
+    for (const element of clone.querySelectorAll('[id]')) element.id = element.id.replace(/^p-/, 'c-');
+    clone.querySelector('legend').textContent = 'Companion model';
+    const build = document.createElement('label');
+    build.append('Gufo build ');
+    const select = document.createElement('select');
+    select.id = 'c-binary';
+    build.append(select);
+    clone.querySelector('legend').after(build);
+    $('llm-fields').after(toggle, clone);
+    check.addEventListener('change', syncKind);
+    $('p-kind').addEventListener('change', syncKind);
+    $('profile-new').addEventListener('click', () => openEditor(null));
+    $('profile-cancel').addEventListener('click', closeEditor);
+    $('profile-form').addEventListener('submit', saveProfile);
+  }
+
+  function syncKind() {
+    const speech = $('p-kind').value === 'speech';
+    $('llm-fields').hidden = speech;
+    $('companion-toggle').hidden = speech;
+    $('companion-fields').hidden = speech || !$('c-enabled').checked;
+    $('speech-fields').hidden = !speech;
+  }
+
+  const setValue = (id, value) => { $(id).value = value ?? ''; };
+
+  function writeServer(prefix, source) {
+    const field = (name) => `${prefix}-${name}`;
+    setValue(field('model'), source.model);
+    setValue(field('mmproj'), source.mmproj);
+    setValue(field('speculative'), source.speculative ?? 'none');
+    setValue(field('draft'), source.draft_model);
+    setValue(field('port'), source.port);
+    $(field('classes')).value = (source.session_classes ?? []).map((row) => `${row.name}=${row.count}x${row.context}`).join('\n');
+    setValue(field('sessions'), source.sessions);
+    setValue(field('context'), source.context);
+    setValue(field('cache'), source.cache_ram_bytes);
+    setValue(field('pending'), source.max_pending);
+    setValue(field('per-client'), source.max_pending_per_client);
+    setValue(field('peek'), source.peek_sessions);
+    setValue(field('extra'), (source.extra_args ?? []).join(' '));
+  }
+
+  function openEditor(profile, copy = false) {
+    const form = $('profile-form');
+    editingId = profile && !copy ? profile.id : null;
+    text($('profile-form-title'), editingId ? `Edit ${profile.label}` : copy ? 'Copy profile' : 'New profile');
+    text($('profile-error'), '');
+    text($('profile-note'), editingId ? 'The ID is fixed. Changes apply when the profile is next started.' : '');
+    $('p-id').readOnly = Boolean(editingId);
+    const source = profile ?? { kind: 'llm', port: 1234, speculative: 'none', session_classes: [], services: [] };
+    setValue('p-id', source.id);
+    setValue('p-label', source.label);
+    setValue('p-kind', source.kind);
+    setValue('p-binary', source.binary ?? $('p-binary').options[0]?.value);
+    setValue('p-memory', source.memory_max_gib);
+    setValue('p-disabled', source.disabled_reason);
+    writeServer('p', source);
+    $('c-enabled').checked = Boolean(source.companion);
+    setValue('c-binary', source.companion?.binary ?? $('c-binary').options[0]?.value);
+    writeServer('c', source.companion ?? { port: 1238, speculative: 'none', session_classes: [] });
+    speechSlots.forEach((slot, index) => {
+      const service = source.services?.[index];
+      slot.mode.value = service?.mode ?? 'asr';
+      slot.port.value = service?.port ?? '';
+      slot.model.value = service?.model ?? '';
+    });
+    syncKind();
+    form.hidden = false;
+    $('p-label').focus();
+  }
+
+  function closeEditor() {
+    $('profile-form').hidden = true;
+    editingId = null;
+  }
+
+  const optionalNumber = (id) => {
+    const value = $(id).value.trim();
+    return value === '' ? null : Number(value);
+  };
+
+  function sessionClasses(prefix) {
+    return $(`${prefix}-classes`).value.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
+      const match = /^([^=\s]+)=(\d+)x(\d+)$/.exec(line);
+      if (!match) throw new Error(`Session class "${line}" must look like NAME=COUNTxCONTEXT`);
+      return { name: match[1], count: Number(match[2]), context: Number(match[3]) };
+    });
+  }
+
+  // The fields of one `gufo serve llm` process: the profile's own (prefix p) or its companion's (prefix c).
+  function readServer(prefix) {
+    const field = (name) => `${prefix}-${name}`;
+    const cache = $(field('cache')).value.trim();
+    const cacheNumber = Number(cache);
+    return {
+      model: $(field('model')).value.trim(),
+      mmproj: $(field('mmproj')).value.trim() || null,
+      speculative: $(field('speculative')).value,
+      draft_model: $(field('draft')).value.trim() || null,
+      port: Number($(field('port')).value),
+      session_classes: sessionClasses(prefix),
+      sessions: optionalNumber(field('sessions')),
+      context: optionalNumber(field('context')),
+      cache_ram_bytes: cache === '' ? null : cache === 'off' || Number.isNaN(cacheNumber) ? cache : cacheNumber,
+      max_pending: optionalNumber(field('pending')),
+      max_pending_per_client: optionalNumber(field('per-client')),
+      peek_sessions: optionalNumber(field('peek')),
+      extra_args: $(field('extra')).value.trim().split(/\s+/).filter(Boolean),
+    };
+  }
+
+  function readProfile() {
+    const kind = $('p-kind').value;
+    const profile = { id: $('p-id').value.trim(), label: $('p-label').value.trim(), kind, binary: $('p-binary').value,
+      memory_max_gib: optionalNumber('p-memory'), disabled_reason: $('p-disabled').value.trim() || null };
+    if (kind === 'speech') {
+      profile.services = speechSlots.filter((slot) => slot.model.value.trim()).map((slot) => (
+        { mode: slot.mode.value, port: Number(slot.port.value), model: slot.model.value.trim() }));
+      return profile;
+    }
+    Object.assign(profile, readServer('p'));
+    profile.companion = $('c-enabled').checked ? { binary: $('c-binary').value, ...readServer('c') } : null;
+    return profile;
+  }
+
+  async function saveProfile(event) {
+    event.preventDefault();
+    let profile;
+    try {
+      profile = readProfile();
+    } catch (error) {
+      text($('profile-error'), error.message);
+      return;
+    }
+    if (!editingId && snapshot?.profiles.some((existing) => existing.id === profile.id)) {
+      text($('profile-error'), `A profile with the ID ${profile.id} exists; edit it instead.`);
+      return;
+    }
+    if (await submit('save', profile.id, { action: 'save', profile })) closeEditor();
+  }
+
+  // Datalists and the build menu follow the server's findings without disturbing what is typed.
+  function fillOptions(list, values) {
+    const key = values.join('\n');
+    if (list.dataset.key === key) return;
+    list.dataset.key = key;
+    const selected = list.value;
+    list.replaceChildren(...values.map((value) => new Option(value, value)));
+    if (list.tagName === 'SELECT' && values.includes(selected)) list.value = selected;
   }
 
   function catalogRow(row, { id }) {
@@ -180,7 +415,11 @@
     text($('server-state'), serverState || 'unknown');
     text($('catalog-error'), catalogError ? `Catalog unavailable: ${catalogError}` : '');
     updateRows('loaded', loaded, loadedRow);
-    updateRows('profiles', profiles, profileRow, { enabled: enabled && !serviceJob, activeProfile: profiles.find(running) });
+    updateRows('profiles', profiles, profileRow, { enabled: enabled && !serviceJob, profiles });
+    fillOptions($('model-files'), (snapshot.files ?? []).map((file) => file.path));
+    fillOptions($('model-dirs'), snapshot.directories ?? []);
+    fillOptions($('p-binary'), snapshot.binaries ?? []);
+    fillOptions($('c-binary'), snapshot.binaries ?? []);
     updateRows('jobs', jobs, jobRow, enabled);
     updateRows('catalog', models, catalogRow, { enabled: enabled && !catalogError, downloads }, !catalogError);
     if (lastAction) {
@@ -199,6 +438,7 @@
   }
 
   function revokeAccess(signIn) {
+    closeEditor();
     clearTimeout(timer);
     if (access) sessionVersion++;
     access = fresh = false;
@@ -260,13 +500,15 @@
     return poll;
   }
 
-  async function submit(action, target) {
+  async function submit(action, target, body = { action, target }) {
     if (!fresh || submitting) return;
     const version = sessionVersion;
+    const errorBox = action === 'save' ? $('profile-error') : $('action-error');
     submitting = true;
     clearTimeout(timer);
     lastAction = undefined;
     text($('action-error'), '');
+    text($('profile-error'), '');
     text($('action-status'), 'Sending request…');
     render();
     try {
@@ -274,17 +516,24 @@
       await poll;
       if (version !== sessionVersion) return;
       if (!fresh) throw new Error('The current state could not be refreshed');
-      const { id } = await request('POST', { action, target });
+      const result = await request('POST', body);
       if (version !== sessionVersion) return;
+      if (result.id === undefined) {  // saved or deleted at once, no job
+        text($('action-status'), action === 'save'
+          ? `Saved ${result.profile.label}.${result.restart_required ? ' Restart it to apply the changes.' : ''}`
+          : `Deleted ${target}.`);
+        return result;
+      }
       if (action === 'cancel') cancellationRequests.add(target);
-      lastAction = { action, id: String(id) };
+      lastAction = { action, id: String(result.id) };
       render();
+      return result;
     } catch (error) {
       if (version !== sessionVersion) return;
       if (error.status === 401) revokeAccess(true);
       else {
         text($('action-status'), '');
-        text($('action-error'), `${actionNames[action]} failed: ${error.message}`);
+        text(errorBox, `${actionNames[action]} failed: ${error.message}`);
       }
     } finally {
       if (access) await refresh();
@@ -294,6 +543,7 @@
     }
   }
 
+  buildEditor();
   window.GufoHeader.init({ onSession(session) {
     if (!session.admin || session.management !== true) {
       revokeAccess(!session.admin);
