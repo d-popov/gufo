@@ -374,7 +374,11 @@ profile**, **Edit** and **Copy** set:
   (`NAME=COUNTxCONTEXT`, one per line) or a session count and context;
 - the RAM cache, request queue limits, the number of finished requests kept
   for the admin's request content, and further Gufo flags (the flags the
-  fields own, `--trace` and `--cache-disk` are refused);
+  fields own, `--trace` and `--cache-disk` are refused). Give a Flash-Next
+  profile a RAM cache of at least the bytes its largest context needs
+  (about 30 KB per token: 7 GiB for 192K, 8 GiB for 256K). With a 1 GiB cache a
+  prompt above roughly 118K tokens failed prefill with "state page access
+  failed" and could hang the GPU; 135K and 175K tokens passed with 7 GiB;
 - or, for a **speech** profile, up to four `gufo serve asr` and `gufo serve tts`
   servers with their ports and model directories, run in one container.
 
