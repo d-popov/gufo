@@ -288,8 +288,9 @@ function renderCards() {
     if (capacity) {
       // The tile's max is what the sessions allow, not the busiest moment; that one is in the tooltip.
       card.max = capacity;
-      card.peakNode.textContent = `max ${capacity}`;
+      card.peakNode.textContent = `${capacity} total`;
       card.peakNode.title = `Sessions of all loaded models. Most running at once in the last ${span}: ${fmt(extreme ?? 0, card.digits)}`;
+      card.peakNode.classList.add('is-total');
     } else {
       // In the title, so the tile does not grow; the window is in its tooltip.
       card.peakNode.textContent = extreme == null ? ''
