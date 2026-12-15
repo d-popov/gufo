@@ -286,10 +286,10 @@ function renderCards() {
     const series = state.history[card.key] ?? [];
     const extreme = extremeOf(series, card.low);
     if (capacity) {
-      // The tile's max is what the sessions allow, not the busiest moment; that one is in the tooltip.
+      // The peak is the statistic, the total what the sessions allow; the total also scales the chart.
       card.max = capacity;
-      card.peakNode.textContent = `${capacity} total`;
-      card.peakNode.title = `Sessions of all loaded models. Most running at once in the last ${span}: ${fmt(extreme ?? 0, card.digits)}`;
+      card.peakNode.textContent = `max ${fmt(extreme ?? 0, card.digits)} of ${capacity}`;
+      card.peakNode.title = `Most requests running at once in the last ${span}, of the ${capacity} sessions of all loaded models`;
       card.peakNode.classList.add('is-total');
     } else {
       // In the title, so the tile does not grow; the window is in its tooltip.
