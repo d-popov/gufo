@@ -4,7 +4,7 @@
 const CARDS = [
   { key: 'decode_tps', icon: 'zap', label: 'Decode (all sessions)', unit: 'tok/s', digits: 1 },
   { key: 'prefill_tps', icon: 'layers', label: 'Prefill (all sessions)', unit: 'tok/s', digits: 0 },
-  { key: 'running', icon: 'activity', label: 'Requests running', digits: 0, sub: (s) => `${fmt(s.queued, 0)} queued` },
+  { key: 'running', icon: 'activity', label: 'Requests running', digits: 0, capacity: true, sub: (s) => `${fmt(s.queued, 0)} queued` },
   { key: 'cache_reuse_pct', icon: 'database', label: 'Cache reuse', unit: '%', digits: 1, max: 100,
     value: (s) => s.cache_reuse_window_pct, sub: () => 'completed requests, last 5 min' },
   { key: 'accept_pct', icon: 'target', label: 'Draft acceptance', unit: '%', digits: 1, max: 100,
@@ -268,21 +268,35 @@ function extremeOf(series, low) {
   return best;
 }
 
+// Sessions the loaded server runs, over every model (session class): what "Requests running" can reach.
+function sessionCapacity() {
+  const total = Object.values(state.props ?? {}).reduce((sum, model) => sum + (model?.total_slots ?? 0), 0);
+  return total > 0 ? total : (state.slots ?? []).length || null;
+}
+
 function renderCards() {
   const sample = state.sample ?? {};
   const span = historyWindowLabel();
   for (const card of CARDS) {
+    const capacity = card.capacity ? sessionCapacity() : null;
     const value = card.value ? card.value(sample) : sample[card.key];
     card.valueNode.textContent = fmt(value, card.digits);
     card.unitNode.textContent = value == null ? '' : card.unit ?? '';
     card.subNode.textContent = card.sub ? card.sub(sample) : '';
     const series = state.history[card.key] ?? [];
     const extreme = extremeOf(series, card.low);
-    // In the title, so the tile does not grow; the window is in its tooltip.
-    card.peakNode.textContent = extreme == null ? ''
-      : `${card.low ? 'low' : 'max'} ${fmt(extreme, card.digits)}${card.unit ? ` ${card.unit}` : ''}`;
-    card.peakNode.title = extreme == null ? '' : `${card.low ? 'Lowest' : 'Highest'} in the last ${span}: `
-      + `${fmt(extreme, card.digits)}${card.unit ? ` ${card.unit}` : ''}`;
+    if (capacity) {
+      // The tile's max is what the sessions allow, not the busiest moment; that one is in the tooltip.
+      card.max = capacity;
+      card.peakNode.textContent = `max ${capacity}`;
+      card.peakNode.title = `Sessions of all loaded models. Most running at once in the last ${span}: ${fmt(extreme ?? 0, card.digits)}`;
+    } else {
+      // In the title, so the tile does not grow; the window is in its tooltip.
+      card.peakNode.textContent = extreme == null ? ''
+        : `${card.low ? 'low' : 'max'} ${fmt(extreme, card.digits)}${card.unit ? ` ${card.unit}` : ''}`;
+      card.peakNode.title = extreme == null ? '' : `${card.low ? 'Lowest' : 'Highest'} in the last ${span}: `
+        + `${fmt(extreme, card.digits)}${card.unit ? ` ${card.unit}` : ''}`;
+    }
     sparkline(card, series);
   }
 }
