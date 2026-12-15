@@ -83,6 +83,13 @@
             </table>
           </div>
           <p id="admin-keys-error" class="bad" hidden></p>
+        <section id="api-howto" class="api-howto" hidden>
+          <h3 class="with-icon"><span data-icon="code"></span>Using the API</h3>
+          <p class="muted">Point any OpenAI-compatible client or harness at one of these base URLs with a key from the table. Create a key below if you have none.</p>
+          <p class="api-pick"><label>Base URL <select id="api-base"></select></label> <label>Model <select id="api-model"></select></label></p>
+          <pre id="api-curl" class="code"></pre>
+          <pre id="api-env" class="code"></pre>
+        </section>
           <div id="admin-keys-manage" hidden>
             <form id="admin-key-form" class="key-form">
               <h3 id="admin-key-form-title">New key</h3>

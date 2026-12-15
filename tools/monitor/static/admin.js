@@ -124,11 +124,53 @@ window.GufoAdmin = (() => {
     node.hidden = !error;
   }
 
+  // "Using the API": base URL, model and a curl and client setup that follow the choices.
+  let apiInfo = null;
+
+  function renderApiHowto() {
+    const box = $('api-howto');
+    if (!box || !apiInfo) return;
+    const bases = apiInfo.base_urls ?? [];
+    const models = apiInfo.models ?? [];
+    const fill = (select, items, label) => {
+      const kept = select.value;
+      select.replaceChildren(...items.map((item) => el('option', { value: label(item).value }, label(item).text)));
+      if (items.some((item) => label(item).value === kept)) select.value = kept;
+    };
+    fill($('api-base'), bases, (b) => ({ value: b.url, text: `${b.label}: ${b.url}` }));
+    fill($('api-model'), models, (m) => ({ value: m, text: m }));
+    const base = $('api-base').value || 'http://127.0.0.1:1234/v1';
+    const model = $('api-model').value || 'MODEL';
+    const body = JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }] });
+    $('api-curl').textContent = [
+      `curl ${base}/chat/completions \\`,
+      '  -H "Authorization: Bearer $GUFO_API_KEY" \\',
+      '  -H "Content-Type: application/json" \\',
+      `  -d '${body.replaceAll("'", "'\\''")}'`,
+    ].join('\n');
+    $('api-env').textContent = [
+      `export OPENAI_BASE_URL=${base}`,
+      'export OPENAI_API_KEY=$GUFO_API_KEY   # a key from the table above',
+      `# model: ${model}`,
+    ].join('\n');
+    box.hidden = false;
+  }
+
+  async function loadApiInfo() {
+    if (!$('api-howto')) return;
+    try {
+      const response = await fetch('/api/admin/api-info', { credentials: 'same-origin', cache: 'no-store' });
+      if (response.ok) apiInfo = await response.json();
+    } catch { /* the block stays hidden */ }
+    renderApiHowto();
+  }
+
   async function load() {
     if (!options.state) {
       fetchedState = await request('GET', '/api/state').catch(() => fetchedState);
     }
     await loadKeys();
+    await loadApiInfo();
   }
 
   async function loadKeys() {
@@ -937,6 +979,7 @@ window.GufoAdmin = (() => {
   function init(settings = {}) {
     options = settings;
     $('admin-key-form').addEventListener('submit', submitKey);
+    for (const id of ['api-base', 'api-model']) $(id)?.addEventListener('change', renderApiHowto);
     $('admin-key-cancel').addEventListener('click', resetKeyForm);
     $('admin-key-access').addEventListener('change', syncModelControls);
     $('admin-key-all-models').addEventListener('change', syncModelControls);

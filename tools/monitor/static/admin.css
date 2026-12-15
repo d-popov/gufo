@@ -38,3 +38,5 @@
   .credit-form { flex-direction: column; }
   .key-form { padding: 20px; }
 }
+.api-howto .api-pick { display: flex; flex-wrap: wrap; gap: 12px; }
+.api-howto pre.code { overflow-x: auto; }

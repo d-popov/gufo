@@ -458,6 +458,16 @@ class MonitorHttpTest(unittest.TestCase):
                 self.assertEqual(job["state"], "succeeded", job)
                 self.assertEqual(installed.read_text(), "test-q4")
 
+    def test_api_info_tells_the_admin_where_and_what_to_call(self):
+        response, _ = self.request("GET", "/api/admin/api-info")
+        self.assertEqual(response.status, 401)
+        response, data = self.request("GET", "/api/admin/api-info", {"X-Admin-Token": ADMIN_TOKEN})
+        self.assertEqual(response.status, 200)
+        info = json.loads(data)
+        self.assertEqual(info["base_urls"][0]["label"], "Local")
+        self.assertTrue(info["base_urls"][0]["url"].endswith("/v1"))
+        self.assertEqual(info["models"], ["fn", "fn-sub"])
+
     def test_voice_settings_page_is_the_admins_and_has_no_network_beyond_the_monitor(self):
         response, _ = self.request("GET", "/voice")
         self.assertEqual((response.status, response.getheader("Location")), (303, "/"))

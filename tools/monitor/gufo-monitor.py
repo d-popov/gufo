@@ -2528,6 +2528,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _admin_logout(self):
         self._send(204, b"", "text/plain", (self._admin_cookie("", 0),))
 
+    def _api_info(self):
+        """What a client needs to call the inference API: where, and which models."""
+        monitor = self.server.monitor
+        bases = [{"label": "Local", "url": monitor.gufo.base_url.rstrip("/") + "/v1"}]
+        billing = self.server.billing
+        public = (billing.config.get("api_base_url") if billing is not None
+                  else self.server.public_url and self.server.public_url.rstrip("/") + "/v1")
+        if public and public not in (base["url"] for base in bases):
+            bases.append({"label": "Public", "url": public})
+        with monitor.cond:
+            models = [model["id"] for model in monitor.models]
+        self._json(200, json.dumps({"base_urls": bases, "models": models}).encode())
+
     def _admin_session(self):
         """What the pages show: the monitor link and the admin areas for "admin"."""
         admin = self._admin()
@@ -3655,6 +3668,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._file(STATIC_DIR / "shares.html", "text/html; charset=utf-8")
         if path == "/api/chat/shares" or (path.startswith("/api/chat/shares/") and path.endswith("/messages")):
             return self._shares_admin("GET", path)
+        if path == "/api/admin/api-info":
+            return self._api_info()
         if path == "/api/state":
             return self._json(200, self.server.monitor.snapshot())
         if path == "/api/stream":
