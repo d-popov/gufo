@@ -247,7 +247,7 @@ async function adminLogin(event) {
 // ---------------------------------------------------------------- admin area
 // The admin signs in from the profile menu (header.js); the session says what to show.
 
-const ADMIN_TABS = ['accounts', 'keys', 'pricing', 'usage', 'deposits'];
+const ADMIN_TABS = ['account', 'accounts', 'keys', 'pricing', 'usage', 'deposits'];
 const BILLING_TABS = ['accounts', 'pricing', 'usage', 'deposits'];  // need the credits portal
 
 function showTab(name) {
@@ -264,7 +264,7 @@ async function onSession(session, previous) {
   $('accounts-off').hidden = portalEnabled;
   for (const tab of ['pricing', 'usage', 'deposits']) $(`tab-${tab}`).hidden = !portalEnabled;
   if (session.admin) {
-    if (!previous?.admin) showTab('accounts');
+    if (!previous?.admin) showTab('account');
     await window.GufoAdmin.load();
   }
 }

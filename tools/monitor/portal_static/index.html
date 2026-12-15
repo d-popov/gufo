@@ -26,6 +26,7 @@
       <div class="section-head">
         <h2 class="with-icon"><span data-icon="shield-check"></span>Admin</h2>
         <div class="tabs" role="tablist" aria-label="Admin">
+          <button type="button" role="tab" id="tab-account" class="tab with-icon" aria-controls="admin-pane-account"><span data-icon="badge-check"></span>Account</button>
           <button type="button" role="tab" id="tab-accounts" class="tab with-icon" aria-controls="admin-pane-accounts"><span data-icon="users"></span>Accounts</button>
           <button type="button" role="tab" id="tab-keys" class="tab with-icon" aria-controls="admin-pane-keys"><span data-icon="key-round"></span>API keys</button>
           <button type="button" role="tab" id="tab-pricing" class="tab with-icon" aria-controls="admin-pane-pricing"><span data-icon="tag"></span>Pricing</button>
@@ -34,7 +35,36 @@
         </div>
       </div>
 
-      <div id="admin-pane-accounts" role="tabpanel" aria-labelledby="tab-accounts">
+      <div id="admin-pane-account" role="tabpanel" aria-labelledby="tab-account">
+        <div class="cards">
+          <div class="card">
+            <div class="card-label with-icon"><span data-icon="shield-check"></span>Signed in as</div>
+            <div class="card-value small">Admin</div>
+            <div class="card-sub">no balance: admin requests are not charged</div>
+          </div>
+          <div class="card">
+            <div class="card-label with-icon"><span data-icon="activity"></span>Server</div>
+            <div id="acct-state" class="card-value small">—</div>
+            <div id="acct-state-sub" class="card-sub"></div>
+          </div>
+          <div class="card">
+            <div class="card-label with-icon"><span data-icon="cpu"></span>Models</div>
+            <div id="acct-models" class="card-value small">—</div>
+            <div id="acct-models-sub" class="card-sub"></div>
+          </div>
+        </div>
+        <p class="muted note">Create and manage keys on the API keys tab. Prices, usage and deposits have their own tabs.</p>
+        <section id="api-howto" class="api-howto" hidden>
+          <h3 class="with-icon"><span data-icon="code"></span>Using the API</h3>
+          <p class="muted">Point any OpenAI-compatible client or harness at one of these base URLs with a key from the API keys tab.</p>
+          <p class="api-pick"><label>Base URL <select id="api-base"></select></label> <label>Model <select id="api-model"></select></label></p>
+          <pre id="api-curl" class="code"></pre>
+          <pre id="api-env" class="code"></pre>
+        </section>
+      </div>
+
+      <div id="admin-pane-accounts" role="tabpanel" aria-labelledby="tab-accounts" hidden>
+
         <p id="accounts-off" class="muted" hidden>The credits portal is not enabled on this server.</p>
         <section id="accounts-section" hidden>
           <dl id="accounts-totals" class="totals"></dl>
@@ -83,13 +113,6 @@
             </table>
           </div>
           <p id="admin-keys-error" class="bad" hidden></p>
-        <section id="api-howto" class="api-howto" hidden>
-          <h3 class="with-icon"><span data-icon="code"></span>Using the API</h3>
-          <p class="muted">Point any OpenAI-compatible client or harness at one of these base URLs with a key from the table. Create a key below if you have none.</p>
-          <p class="api-pick"><label>Base URL <select id="api-base"></select></label> <label>Model <select id="api-model"></select></label></p>
-          <pre id="api-curl" class="code"></pre>
-          <pre id="api-env" class="code"></pre>
-        </section>
           <div id="admin-keys-manage" hidden>
             <form id="admin-key-form" class="key-form">
               <h3 id="admin-key-form-title">New key</h3>

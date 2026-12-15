@@ -165,10 +165,24 @@ window.GufoAdmin = (() => {
     renderApiHowto();
   }
 
+  // The admin's account view: no balance to show, so the server and the models its keys can call.
+  function renderAdminAccount() {
+    if (!$('acct-state')) return;
+    const state = currentState() ?? {};
+    const models = state.models ?? [];
+    const sessions = Object.values(state.props ?? {}).reduce((sum, model) => sum + (model?.total_slots ?? 0), 0);
+    $('acct-state').textContent = state.status?.state ?? 'unknown';
+    $('acct-state-sub').textContent = sessions ? `${sessions} sessions` : '';
+    $('acct-models').textContent = models.length ? models.map((model) => model.id).join(', ') : 'none loaded';
+    $('acct-models-sub').textContent = models.map((model) => (model.context_length
+      ? `${model.id}: ${model.context_length.toLocaleString('en-US')} tokens` : model.id)).join(' · ');
+  }
+
   async function load() {
     if (!options.state) {
       fetchedState = await request('GET', '/api/state').catch(() => fetchedState);
     }
+    renderAdminAccount();
     await loadKeys();
     await loadApiInfo();
   }
