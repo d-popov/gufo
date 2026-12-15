@@ -224,7 +224,7 @@
     text($('profile-error'), '');
     text($('profile-note'), editingId ? 'The ID is fixed. Changes apply when the profile is next started.' : '');
     $('p-id').readOnly = Boolean(editingId);
-    const source = profile ?? { kind: 'llm', port: 1234, speculative: 'none', session_classes: [], services: [] };
+    const source = profile ?? { kind: 'llm', port: 1234, speculative: 'none', session_classes: [], services: [], peek_sessions: 32 };
     setValue('p-id', source.id);
     setValue('p-label', source.label);
     setValue('p-kind', source.kind);
