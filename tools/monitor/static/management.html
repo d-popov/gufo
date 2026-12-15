@@ -60,9 +60,9 @@
             <label>Speculative decoding <select id="p-speculative"><option value="none">off</option><option value="mtp">mtp</option><option value="dflash2">dflash2</option><option value="dspark">dspark</option></select></label>
             <label class="wide">Draft model (mtp: leave empty when the model embeds it) <input id="p-draft" list="model-files"></label>
             <label>Port <input id="p-port" type="number" min="1024" max="65535" value="1234"></label>
-            <label class="wide">Session classes, one per line as NAME=COUNTxCONTEXT <textarea id="p-classes" rows="3" spellcheck="false" placeholder="qwen4-35b-a3b=2x372736"></textarea></label>
-            <label>Sessions (without classes) <input id="p-sessions" type="number" min="1"></label>
-            <label>Context per session <input id="p-context" type="number" min="256"></label>
+            <label class="wide">Session classes, one per line as NAME=COUNTxCONTEXT (COUNT is how many requests run at once) <textarea id="p-classes" rows="3" spellcheck="false" placeholder="qwen4-35b-a3b=2x372736"></textarea></label>
+            <label>Sessions (with one class it sets that class's COUNT) <input id="p-sessions" type="number" min="1"></label>
+            <label>Context per session (with one class it sets that class's CONTEXT) <input id="p-context" type="number" min="256"></label>
             <label>RAM cache bytes, or off <input id="p-cache" placeholder="automatic"></label>
             <label>Max pending requests <input id="p-pending" type="number" min="0"></label>
             <label>Max pending per client <input id="p-per-client" type="number" min="0"></label>

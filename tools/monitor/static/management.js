@@ -269,15 +269,29 @@
     const field = (name) => `${prefix}-${name}`;
     const cache = $(field('cache')).value.trim();
     const cacheNumber = Number(cache);
+    const classes = sessionClasses(prefix);
+    let sessions = optionalNumber(field('sessions'));
+    let context = optionalNumber(field('context'));
+    if (classes.length && (sessions !== null || context !== null)) {
+      // One class: Sessions and Context set its COUNT and CONTEXT. Several: the lines are the one place to say it.
+      if (classes.length > 1) {
+        throw new Error('With several session classes, change COUNT and CONTEXT in the class lines and leave Sessions and Context empty.');
+      }
+      classes[0] = { ...classes[0], count: sessions ?? classes[0].count, context: context ?? classes[0].context };
+      sessions = context = null;
+      $(field('classes')).value = `${classes[0].name}=${classes[0].count}x${classes[0].context}`;
+      $(field('sessions')).value = '';
+      $(field('context')).value = '';
+    }
     return {
       model: $(field('model')).value.trim(),
       mmproj: $(field('mmproj')).value.trim() || null,
       speculative: $(field('speculative')).value,
       draft_model: $(field('draft')).value.trim() || null,
       port: Number($(field('port')).value),
-      session_classes: sessionClasses(prefix),
-      sessions: optionalNumber(field('sessions')),
-      context: optionalNumber(field('context')),
+      session_classes: classes,
+      sessions,
+      context,
       cache_ram_bytes: cache === '' ? null : cache === 'off' || Number.isNaN(cacheNumber) ? cache : cacheNumber,
       max_pending: optionalNumber(field('pending')),
       max_pending_per_client: optionalNumber(field('per-client')),
