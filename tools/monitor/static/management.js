@@ -208,8 +208,9 @@
     setValue(field('draft'), source.draft_model);
     setValue(field('port'), source.port);
     $(field('classes')).value = (source.session_classes ?? []).map((row) => `${row.name}=${row.count}x${row.context}`).join('\n');
-    setValue(field('sessions'), source.sessions);
-    setValue(field('context'), source.context);
+    const only = source.session_classes?.length === 1 ? source.session_classes[0] : null;  // the simple fields show it
+    setValue(field('sessions'), only ? only.count : source.sessions);
+    setValue(field('context'), only ? only.context : source.context);
     setValue(field('cache'), source.cache_ram_bytes);
     setValue(field('pending'), source.max_pending);
     setValue(field('per-client'), source.max_pending_per_client);

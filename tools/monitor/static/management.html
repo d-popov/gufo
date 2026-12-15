@@ -60,14 +60,19 @@
             <label>Speculative decoding <select id="p-speculative"><option value="none">off</option><option value="mtp">mtp</option><option value="dflash2">dflash2</option><option value="dspark">dspark</option></select></label>
             <label class="wide">Draft model (mtp: leave empty when the model embeds it) <input id="p-draft" list="model-files"></label>
             <label>Port <input id="p-port" type="number" min="1024" max="65535" value="1234"></label>
-            <label class="wide">Session classes, one per line as NAME=COUNTxCONTEXT (COUNT is how many requests run at once) <textarea id="p-classes" rows="3" spellcheck="false" placeholder="qwen4-35b-a3b=2x372736"></textarea></label>
-            <label>Sessions (with one class it sets that class's COUNT) <input id="p-sessions" type="number" min="1"></label>
-            <label>Context per session (with one class it sets that class's CONTEXT) <input id="p-context" type="number" min="256"></label>
-            <label>RAM cache bytes, or off <input id="p-cache" placeholder="automatic"></label>
-            <label>Max pending requests <input id="p-pending" type="number" min="0"></label>
-            <label>Max pending per client <input id="p-per-client" type="number" min="0"></label>
-            <label>Keep last N requests for admin <input id="p-peek" type="number" min="0"></label>
-            <label class="wide">Extra Gufo flags (for example --think off) <input id="p-extra" spellcheck="false"></label>
+            <label>Concurrent requests (how many run at once) <input id="p-sessions" type="number" min="1"></label>
+            <label>Queue length (requests that wait when all are busy; 0 refuses them) <input id="p-pending" type="number" min="0"></label>
+            <label>Context per request, in tokens <input id="p-context" type="number" min="256"></label>
+            <label>RAM cache in bytes, or off (at least 30 KB per context token) <input id="p-cache" placeholder="automatic"></label>
+            <details class="wide advanced">
+              <summary>Advanced</summary>
+              <div class="field-grid">
+                <label class="wide">Several session classes, one per line as NAME=COUNTxCONTEXT (replaces the three fields above when it has more than one line) <textarea id="p-classes" rows="3" spellcheck="false" placeholder="qwen4-35b-a3b=2x372736"></textarea></label>
+                <label>Queue length per client <input id="p-per-client" type="number" min="0"></label>
+                <label>Keep last N requests for admin <input id="p-peek" type="number" min="0"></label>
+                <label class="wide">Extra Gufo flags (for example --think off) <input id="p-extra" spellcheck="false"></label>
+              </div>
+            </details>
           </fieldset>
           <fieldset id="speech-fields" class="field-grid" hidden>
             <legend>Speech servers (one container)</legend>
