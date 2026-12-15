@@ -213,7 +213,6 @@
     setValue(field('context'), only ? only.context : source.context);
     setValue(field('cache'), source.cache_ram_bytes);
     setValue(field('pending'), source.max_pending);
-    setValue(field('per-client'), source.max_pending_per_client);
     setValue(field('peek'), source.peek_sessions);
     setValue(field('extra'), (source.extra_args ?? []).join(' '));
   }
@@ -294,8 +293,9 @@
       sessions,
       context,
       cache_ram_bytes: cache === '' ? null : cache === 'off' || Number.isNaN(cacheNumber) ? cache : cacheNumber,
-      max_pending: optionalNumber(field('pending')),
-      max_pending_per_client: optionalNumber(field('per-client')),
+      max_pending: optionalNumber(field('pending')) ?? 16,
+      // One number: a single client may use the whole queue, so the queue length is the only limit.
+      max_pending_per_client: optionalNumber(field('pending')) ?? 16,
       peek_sessions: optionalNumber(field('peek')),
       extra_args: $(field('extra')).value.trim().split(/\s+/).filter(Boolean),
     };
