@@ -29,6 +29,11 @@
 .management .field-grid label.wide, .management .field-grid .wide { grid-column: 1 / -1; }
 .management .field-grid input, .management .field-grid select, .management .field-grid textarea { font: inherit; }
 .management .field-grid textarea, .management #p-model, .management #p-draft, .management #p-mmproj { font-family: monospace; }
+.management .class-editor { display: flex; flex-direction: column; gap: 8px; }
+.management .class-row { display: grid; grid-template-columns: 1fr 7rem 12rem auto; gap: 8px; }
+.management .class-row input { font: inherit; }
+.management .class-row input:first-child, .management .class-row input:nth-child(3) { font-family: monospace; }
+.management .class-total { margin: 0; }
 .management .speech-row { display: grid; grid-template-columns: 6rem 8rem 1fr; gap: 8px; margin-bottom: 8px; }
 .management details.advanced { margin-top: 4px; }
 .management details.advanced > summary { cursor: pointer; color: var(--accent); margin-bottom: 8px; }

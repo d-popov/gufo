@@ -286,7 +286,7 @@ class Management:
             raise ManagementError(409, "another management operation is in progress")
 
     def submit(self, action, target):
-        if action not in ("start", "stop", "install", "cancel") or not isinstance(target, str) or not target:
+        if action not in ("start", "stop", "restart", "install", "cancel") or not isinstance(target, str) or not target:
             raise ManagementError(400, "invalid management action or target")
         if action == "cancel":
             with self._lock:
@@ -376,7 +376,8 @@ class Management:
         for profile in required:
             if states[profile] not in _STEADY_STATES:
                 raise RuntimeError(f"{profile} is {states[profile]}; cannot {job.action} {target}")
-        if job.action == "start":
+        starting = job.action in ("start", "restart")
+        if starting:
             self._prepare(job, target)
             others = [name for name in conflicts if states[name] == "active"]
             for name in others:
@@ -385,14 +386,18 @@ class Management:
                 for name, state in self._profile_states().items():
                     if (name in conflicts and state not in ("inactive", "failed")) or (
                             name == target and state not in _STEADY_STATES):
-                        raise RuntimeError(f"{name} is {state}; cannot start {target}")
-        self._unit_action(job, job.action, target)
+                        raise RuntimeError(f"{name} is {state}; cannot {job.action} {target}")
+            if job.action == "restart" and states[target] == "active":
+                self._unit_action(job, "stop", target)
+            if states[target] == "failed":  # a unit that hit its start limit refuses to start until reset
+                self._unit_action(job, "reset-failed", target)
+        self._unit_action(job, "start" if starting else "stop", target)
         states = self._profile_states()
         state = states[target]
-        expected = "active" if job.action == "start" else "inactive"
+        expected = "active" if starting else "inactive"
         if state != expected:
             raise RuntimeError(f"{target} is {state} after {job.action}; expected {expected}")
-        if job.action == "start":
+        if starting:
             for name in conflicts:
                 if states[name] not in ("inactive", "failed"):
                     raise RuntimeError(f"{name} is {states[name]} after starting {target}")

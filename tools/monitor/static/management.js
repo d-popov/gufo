@@ -5,7 +5,7 @@
   const endpoint = '/api/admin/management';
   const rowsByView = new Map(['loaded', 'profiles', 'jobs', 'catalog'].map((name) => [name, new Map()]));
   const cancellationRequests = new Set();
-  const actionNames = { start: 'Start', stop: 'Stop', install: 'Install', cancel: 'Cancel', save: 'Save', delete: 'Delete' };
+  const actionNames = { start: 'Start', stop: 'Stop', restart: 'Restart', install: 'Install', cancel: 'Cancel', save: 'Save', delete: 'Delete' };
   const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
   const pending = ({ state }) => state === 'queued' || state === 'running';
   const running = ({ state }) => ['active', 'reloading', 'refreshing'].includes(state);
@@ -114,6 +114,7 @@
     actions.className = 'profile-actions';
     cell(row).append(actions);
     const start = control(actions, 'start', id);
+    const restart = control(actions, 'restart', id);
     const stop = control(actions, 'stop', id, 'secondary danger');
     let current;
     localButton(actions, 'Edit', () => openEditor(current));
@@ -134,6 +135,8 @@
       start(other ? 'Switch to' : 'Start', title, enabled && stopped && !profile.disabled_reason,
         `${other ? `Switch from ${other.label || other.id} to ${title}` : `Start ${title}`}? ` +
         'Starting replaces any running profile on the same port and may interrupt in-flight requests.');
+      restart('Restart', title, enabled && profile.state === 'active' && !profile.disabled_reason,
+        `Restart ${title}? It stops and starts again with its saved settings, and in-flight requests are interrupted.`);
       stop('Stop', title, enabled && running(profile),
         `Stop ${title}? This will take the profile offline and may interrupt in-flight requests.`);
       remove('Delete', title, enabled && stopped, `Delete the profile ${title}? Its systemd unit is removed.`);
@@ -183,6 +186,8 @@
     build.append(select);
     clone.querySelector('legend').after(build);
     $('llm-fields').after(toggle, clone);
+    buildClasses('p');
+    buildClasses('c');
     check.addEventListener('change', syncKind);
     $('p-kind').addEventListener('change', syncKind);
     $('profile-new').addEventListener('click', () => openEditor(null));
@@ -200,6 +205,112 @@
 
   const setValue = (id, value) => { $(id).value = value ?? ''; };
 
+  // Session classes: one row per class with its own alias, count and context. K and M mean 1024 and 1048576 tokens.
+  const contextUnits = { k: 1024, m: 1024 * 1024 };
+
+  function parseContext(value) {
+    const match = /^(\d+(?:\.\d+)?)\s*([km])?$/i.exec(value.trim());
+    return match ? Math.round(Number(match[1]) * (contextUnits[(match[2] ?? '').toLowerCase()] ?? 1)) : NaN;
+  }
+
+  function formatContext(tokens) {
+    for (const [unit, size] of [['M', contextUnits.m], ['K', contextUnits.k]]) {
+      if (tokens % size === 0) return `${tokens / size}${unit}`;
+    }
+    return String(tokens);
+  }
+
+  const classRows = (prefix) => [...$(`${prefix}-classes`).querySelectorAll('.class-row')];
+
+  function updateClassTotal(prefix) {
+    let sessions = 0;
+    let tokens = 0;
+    for (const row of classRows(prefix)) {
+      const [, count, context] = row.querySelectorAll('input');
+      const n = Number(count.value);
+      const c = parseContext(context.value);
+      if (Number.isInteger(n) && n > 0) sessions += n;
+      if (Number.isInteger(n) && n > 0 && c > 0) tokens += n * c;
+    }
+    text($(`${prefix}-classes`).querySelector('.class-total'),
+      `${number.format(sessions)} sessions, ${number.format(tokens)} context tokens in total (${number.format(tokens / contextUnits.m)}M)`);
+  }
+
+  function addClassRow(prefix, { name = '', count = '', context = '' } = {}) {
+    const row = document.createElement('div');
+    row.className = 'class-row';
+    const fields = [
+      ['text', 'Model alias', 'model alias (empty = default)', name],
+      ['number', 'Sessions', 'sessions', count],
+      ['text', 'Context in tokens', 'context: 128K, 1M or 131072', context === '' ? '' : formatContext(context)],
+    ].map(([type, label, placeholder, value]) => {
+      const input = document.createElement('input');
+      input.type = type;
+      input.placeholder = placeholder;
+      input.value = value;
+      input.setAttribute('aria-label', label);
+      if (type === 'number') input.min = '1';
+      else input.spellcheck = false;
+      input.addEventListener('input', () => updateClassTotal(prefix));
+      return input;
+    });
+    row.append(...fields);
+    localButton(row, '−', () => { row.remove(); updateClassTotal(prefix); }).setAttribute('aria-label', 'Remove this session class');
+    $(`${prefix}-classes`).querySelector('.class-rows').append(row);
+    updateClassTotal(prefix);
+  }
+
+  function buildClasses(prefix) {
+    const box = $(`${prefix}-classes`);
+    const title = document.createElement('strong');
+    title.textContent = 'Sessions';
+    const hint = document.createElement('span');
+    hint.className = 'muted';
+    hint.textContent = ' Each row is a pool of concurrent requests with its own context, named by the model alias it serves. A single row without an alias is the plain default.';
+    const rows = document.createElement('div');
+    rows.className = 'class-rows';
+    const total = document.createElement('p');
+    total.className = 'muted class-total';
+    box.append(title, hint, rows);
+    localButton(box, '+ Add class', () => addClassRow(prefix));
+    box.append(total);
+  }
+
+  function writeClasses(prefix, source) {
+    $(`${prefix}-classes`).querySelector('.class-rows').replaceChildren();
+    if (source.session_classes?.length) {
+      for (const row of source.session_classes) addClassRow(prefix, row);
+    } else {
+      addClassRow(prefix, { count: source.sessions ?? '', context: source.context ?? '' });
+    }
+  }
+
+  function readClasses(prefix) {
+    const rows = classRows(prefix).map((row) => {
+      const [name, count, context] = [...row.querySelectorAll('input')].map((input) => input.value.trim());
+      return { name, count, context };
+    }).filter((row) => row.name || row.count || row.context);
+    const toCount = (value, index) => {
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < 1) throw new Error(`Session row ${index + 1}: sessions must be a whole number, at least 1`);
+      return parsed;
+    };
+    const toContext = (value, index) => {
+      const parsed = parseContext(value);
+      if (!(parsed >= 256)) throw new Error(`Session row ${index + 1}: context must be at least 256 tokens, like 128K, 1M or 131072`);
+      return parsed;
+    };
+    if (rows.length === 1 && !rows[0].name) {  // the plain default: either value may stay empty
+      return { classes: [], sessions: rows[0].count ? toCount(rows[0].count, 0) : null,
+        context: rows[0].context ? toContext(rows[0].context, 0) : null };
+    }
+    const classes = rows.map((row, index) => {
+      if (!row.name) throw new Error(`Session row ${index + 1} needs a model alias when there are several rows`);
+      return { name: row.name, count: toCount(row.count, index), context: toContext(row.context, index) };
+    });
+    return { classes, sessions: null, context: null };
+  }
+
   function writeServer(prefix, source) {
     const field = (name) => `${prefix}-${name}`;
     setValue(field('model'), source.model);
@@ -207,10 +318,7 @@
     setValue(field('speculative'), source.speculative ?? 'none');
     setValue(field('draft'), source.draft_model);
     setValue(field('port'), source.port);
-    $(field('classes')).value = (source.session_classes ?? []).map((row) => `${row.name}=${row.count}x${row.context}`).join('\n');
-    const only = source.session_classes?.length === 1 ? source.session_classes[0] : null;  // the simple fields show it
-    setValue(field('sessions'), only ? only.count : source.sessions);
-    setValue(field('context'), only ? only.context : source.context);
+    writeClasses(prefix, source);
     setValue(field('cache'), source.cache_ram_bytes);
     setValue(field('pending'), source.max_pending);
     setValue(field('peek'), source.peek_sessions);
@@ -256,33 +364,13 @@
     return value === '' ? null : Number(value);
   };
 
-  function sessionClasses(prefix) {
-    return $(`${prefix}-classes`).value.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
-      const match = /^([^=\s]+)=(\d+)x(\d+)$/.exec(line);
-      if (!match) throw new Error(`Session class "${line}" must look like NAME=COUNTxCONTEXT`);
-      return { name: match[1], count: Number(match[2]), context: Number(match[3]) };
-    });
-  }
 
   // The fields of one `gufo serve llm` process: the profile's own (prefix p) or its companion's (prefix c).
   function readServer(prefix) {
     const field = (name) => `${prefix}-${name}`;
     const cache = $(field('cache')).value.trim();
     const cacheNumber = Number(cache);
-    const classes = sessionClasses(prefix);
-    let sessions = optionalNumber(field('sessions'));
-    let context = optionalNumber(field('context'));
-    if (classes.length && (sessions !== null || context !== null)) {
-      // One class: Sessions and Context set its COUNT and CONTEXT. Several: the lines are the one place to say it.
-      if (classes.length > 1) {
-        throw new Error('With several session classes, change COUNT and CONTEXT in the class lines and leave Sessions and Context empty.');
-      }
-      classes[0] = { ...classes[0], count: sessions ?? classes[0].count, context: context ?? classes[0].context };
-      sessions = context = null;
-      $(field('classes')).value = `${classes[0].name}=${classes[0].count}x${classes[0].context}`;
-      $(field('sessions')).value = '';
-      $(field('context')).value = '';
-    }
+    const { classes, sessions, context } = readClasses(prefix);
     return {
       model: $(field('model')).value.trim(),
       mmproj: $(field('mmproj')).value.trim() || null,

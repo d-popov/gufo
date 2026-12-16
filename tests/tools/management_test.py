@@ -74,11 +74,12 @@ elif operation == "daemon-reload":
     next_path.write_text(json.dumps(state))
     next_path.replace(path)
 else:
-    assert len(args) == 2 and args[0] == "--" and operation in ("start", "stop"), args
+    assert len(args) == 2 and args[0] == "--" and operation in ("start", "stop", "reset-failed"), args
     unit = args[1]
     state["actions"].append([operation, unit])
     failed = operation == "start" and state["fail_start"]
-    state["units"][unit] = "failed" if failed else "active" if operation == "start" else "inactive"
+    state["units"][unit] = (
+        "failed" if failed else "active" if operation == "start" else "inactive")
     next_path = path.with_suffix(".next")
     next_path.write_text(json.dumps(state))
     next_path.replace(path)
@@ -186,6 +187,21 @@ class ManagementTest(unittest.TestCase):
         with self.assertRaises(management.ManagementError) as error:
             manager.submit("stop", "unmanaged.service")
         self.assertEqual(error.exception.status, 404)
+
+    def test_restart_stops_then_starts_the_running_profile(self):
+        manager = self.manager()
+        status, job = self.finished(manager, manager.submit("restart", "old"))
+        self.assertEqual(job["state"], "succeeded", job["output"])
+        self.assertEqual([row["state"] for row in status["profiles"]], ["active", "inactive", "active"])
+        self.assertEqual(json.loads(self.systemd_state.read_text())["actions"],
+                         [["stop", "gufo-old.service"], ["start", "gufo-old.service"]])
+
+    def test_start_resets_a_unit_that_hit_its_start_limit(self):
+        manager = self.manager(**{"gufo-old.service": "failed"})
+        _, job = self.finished(manager, manager.submit("restart", "old"))
+        self.assertEqual(job["state"], "succeeded", job["output"])
+        self.assertEqual(json.loads(self.systemd_state.read_text())["actions"],
+                         [["reset-failed", "gufo-old.service"], ["start", "gufo-old.service"]])
 
     def test_failed_switch_is_not_ready(self):
         manager = self.manager(fail_start=True)

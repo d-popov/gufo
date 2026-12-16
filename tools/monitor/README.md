@@ -370,8 +370,10 @@ profile**, **Edit** and **Copy** set:
 
 - the Gufo build, the model file, an optional vision projector, the
   speculative mode (`mtp`, `dflash2`, `dspark`) and its draft model;
-- the port and the sessions: either session classes
-  (`NAME=COUNTxCONTEXT`, one per line) or a session count and context;
+- the port and the sessions, as one row per session class (model alias,
+  session count, context such as `128K`, `1M` or `131072`; rows can be added
+  and removed, and the form shows the total). A single row without an alias
+  is a plain session count and context;
 - the RAM cache, request queue limits, the number of finished requests kept
   for the admin's request content, and further Gufo flags (the flags the
   fields own, `--trace` and `--cache-disk` are refused). Give a Flash-Next
