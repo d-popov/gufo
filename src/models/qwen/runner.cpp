@@ -754,6 +754,13 @@ public:
       std::uint32_t max_context) const override {
     return RequestStateBytes(max_context);
   }
+  [[nodiscard]] std::optional<std::size_t> SessionDemandMappedBytes(
+      std::uint32_t max_context) const override {
+    return mem::DemandMapped()
+               ? hip::QwenGpuArena::KvBytes(model_->GetConfig(), max_context,
+                                            execution_policy_)
+               : 0;
+  }
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
       cache::Adapter& adapter, cache::Slot& slot) const override {
     // The verifier admits a wide lookup copy; the draft keeps neural blocks

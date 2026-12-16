@@ -29,28 +29,44 @@ std::size_t RegionPageBytes(const RegionShape& shape,
   return pages * kPageBytes;
 }
 
+SessionFit FitSessionClasses(const std::vector<SessionClassBytes>& classes,
+                             std::size_t capacity) noexcept {
+  SessionFit fit;
+  std::size_t claimed = 0, fixed_all = 0, widest_demand = 0;
+  bool all_fit = true;
+  for (const auto& c : classes) {
+    if (c.session_bytes == 0 || c.count == 0)
+      continue;
+    const std::size_t fitting =
+        std::min(c.count, (capacity - claimed) / c.session_bytes);
+    fit.full_sessions += fitting;
+    claimed += fitting * c.session_bytes;
+    all_fit = all_fit && fitting == c.count;
+    const std::size_t demand = std::min(c.demand_bytes, c.session_bytes);
+    const std::size_t fixed = c.session_bytes - demand;
+    widest_demand = std::max(widest_demand, demand);
+    if (fixed != 0 && c.count > (capacity - fixed_all) / fixed) {
+      fit.kind = SessionFit::Kind::kRefused;
+      return fit;
+    }
+    fixed_all += c.count * fixed;
+  }
+  if (all_fit)
+    return fit;
+  fit.kind = SessionFit::Kind::kRefused;
+  if (widest_demand == 0 || fit.full_sessions == 0 || claimed < fixed_all ||
+      claimed - fixed_all < widest_demand)
+    return fit;
+  fit.kind = SessionFit::Kind::kShared;
+  fit.cap_bytes = claimed - fixed_all;
+  return fit;
+}
+
 SessionFit FitSessions(std::size_t sessions, std::size_t session_bytes,
                        std::size_t demand_bytes,
                        std::size_t capacity) noexcept {
-  SessionFit fit;
-  if (session_bytes == 0 || sessions == 0)
-    return fit;
-  fit.full_sessions = capacity / session_bytes;
-  if (sessions <= fit.full_sessions)
-    return fit;
-  fit.kind = SessionFit::Kind::kRefused;
-  demand_bytes = std::min(demand_bytes, session_bytes);
-  const std::size_t fixed = session_bytes - demand_bytes;
-  if (demand_bytes == 0 || fit.full_sessions == 0 ||
-      (fixed != 0 && sessions > capacity / fixed))
-    return fit;
-  const std::size_t held = fit.full_sessions * session_bytes;
-  const std::size_t fixed_all = sessions * fixed;
-  if (held < fixed_all || held - fixed_all < demand_bytes)
-    return fit;
-  fit.kind = SessionFit::Kind::kShared;
-  fit.cap_bytes = held - fixed_all;
-  return fit;
+  return FitSessionClasses({{sessions, session_bytes, demand_bytes}},
+                           capacity);
 }
 
 StateAccount::~StateAccount() {

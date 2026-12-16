@@ -343,6 +343,10 @@ public:
       std::uint32_t max_context) const override {
     return model_->SessionBytes(SessionMode(), max_context);
   }
+  [[nodiscard]] std::optional<std::size_t> SessionDemandMappedBytes(
+      std::uint32_t max_context) const override {
+    return model_->DemandMappedBytes(SessionMode(), max_context);
+  }
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
       cache::Adapter& adapter, cache::Slot& slot) const override {
     auto& flash = dynamic_cast<models::qwen4exp::ContinuationAdapter&>(adapter);

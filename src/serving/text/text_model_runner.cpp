@@ -285,19 +285,27 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
       per_state_reservation.has_value()) {
     // Sessions take the bytes of their own class's context.
     const std::size_t capacity = *resources.state_capacity_bytes;
-    std::size_t claimed = 0;
+    std::vector<mem::SessionClassBytes> sized;
     for (const auto& session_class : classes) {
       auto claim = resources;
       claim.per_request_state_bytes =
           runner->SessionStateBytes(session_class.max_context);
-      const auto per_request = PerStateReservationBytes(claim).value_or(0);
-      if (per_request != 0 &&
-          (session_class.count > (capacity - claimed) / per_request))
-        throw std::invalid_argument(
-            "text runner request-state claim exceeds state capacity: session "
-            "class '" +
-            session_class.name + "' does not fit beside the classes before it");
-      claimed += session_class.count * per_request;
+      sized.push_back(
+          {.count = session_class.count,
+           .session_bytes = PerStateReservationBytes(claim).value_or(0),
+           .demand_bytes = runner->SessionDemandMappedBytes(
+                                     session_class.max_context)
+                               .value_or(0)});
+    }
+    const auto fit = mem::FitSessionClasses(sized, capacity);
+    if (fit.kind == mem::SessionFit::Kind::kShared) {
+      shared_state = fit;
+    } else if (fit.kind == mem::SessionFit::Kind::kRefused) {
+      throw std::invalid_argument(
+          "text runner request-state claim exceeds state capacity: the "
+          "session classes do not fit in " +
+          std::to_string(capacity) +
+          " bytes of device memory, even sharing their demand-mapped state");
     }
   } else if (resources.state_capacity_bytes.has_value() &&
              per_state_reservation.has_value()) {
@@ -377,12 +385,24 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
   };
 }
 
+/// The contexts the sessions have: the runner's, or each class's.
+std::string ContextsLabel(const std::vector<TextSessionClass>& classes,
+                          std::uint32_t max_context) {
+  if (classes.front().name.empty())
+    return std::to_string(max_context);
+  std::string label;
+  for (const auto& c : classes)
+    label += (label.empty() ? "" : ",") + c.name + ":" +
+             std::to_string(c.count) + "x" + std::to_string(c.max_context);
+  return label;
+}
+
 /// Caps the state ledger's promise while sessions share their state, from
 /// before their regions exist until after they are gone.
 class SharedStateCap {
 public:
   SharedStateCap(const std::optional<mem::SessionFit>& fit,
-                 std::size_t sessions, std::uint32_t context) {
+                 std::size_t sessions, const std::string& contexts) {
     if (!fit)
       return;
     auto& ledger = mem::StateLedger::Process();
@@ -394,7 +414,7 @@ public:
     Logger::Info(
         "memory",
         "event=sessions_share_state sessions=" + std::to_string(sessions) +
-            " context=" + std::to_string(context) +
+            " context=" + contexts +
             " full_context_sessions=" + std::to_string(fit->full_sessions) +
             " shared_state_bytes=" + std::to_string(fit->cap_bytes));
   }
@@ -423,7 +443,7 @@ struct TextRunnerPool::Impl {
             std::accumulate(
                 classes.begin(), classes.end(), std::size_t{0},
                 [](std::size_t sum, const auto& c) { return sum + c.count; }),
-            validated.descriptor.max_context) {
+            ContextsLabel(classes, validated.descriptor.max_context)) {
     const bool named = !classes.front().name.empty();
     if (!named)
       classes.front().max_context = validated.descriptor.max_context;

@@ -60,6 +60,22 @@ struct SessionFit {
                                      std::size_t demand_bytes,
                                      std::size_t capacity) noexcept;
 
+/// One session class for FitSessionClasses.
+struct SessionClassBytes {
+  std::size_t count{0};
+  std::size_t session_bytes{0};
+  std::size_t demand_bytes{0};
+};
+
+/// FitSessions for classes of different sizes. The classes claim `capacity`
+/// in order, each as many full-context sessions as fit beside the earlier
+/// ones; `full_sessions` counts them and `cap_bytes` is what they hold minus
+/// the fixed state of every session. The cap must also leave one full
+/// session of the class with the most demand-mapped state.
+[[nodiscard]] SessionFit FitSessionClasses(
+    const std::vector<SessionClassBytes>& classes,
+    std::size_t capacity) noexcept;
+
 /// The state of one session: the regions it writes and the pages it may map.
 ///
 /// A session's regions reserve their whole context as addresses, but the

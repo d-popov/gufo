@@ -159,6 +159,21 @@ void Fit() {
   // Fixed state of 9 sessions (18) leaves 2 of 20 held: less than one
   // full session's demand-mapped state.
   assert(FitSessions(9, 10, 8, 25).kind == Kind::kRefused);
+
+  // Classes of 10 (8 demand-mapped) x2 and 4 (3 demand-mapped) x3 in 25:
+  // the first claims 20, one of the second fits beside it (held 24). The
+  // fixed state is 2 * 2 + 3 * 1 = 7, so 17 is shared, at least one full
+  // session's 8.
+  using gufo::mem::FitSessionClasses;
+  auto classes = FitSessionClasses({{2, 10, 8}, {3, 4, 3}}, 25);
+  assert(classes.kind == Kind::kShared && classes.full_sessions == 3 &&
+         classes.cap_bytes == 17);
+  assert(FitSessionClasses({{2, 10, 8}, {1, 4, 3}}, 25).kind == Kind::kFits);
+  // A single class agrees with FitSessions.
+  assert(FitSessionClasses({{4, 10, 8}}, 25).cap_bytes == fit.cap_bytes);
+  // Fixed state alone (3 * 10 of nothing demand-mapped) does not fit.
+  assert(FitSessionClasses({{2, 10, 8}, {20, 4, 0}}, 25).kind ==
+         Kind::kRefused);
 }
 
 void CapAndAccounts() {

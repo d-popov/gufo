@@ -895,6 +895,15 @@ public:
     (void)max_context;
     return ResourceClaim().per_request_state_bytes;
   }
+  /// The part of SessionStateBytes(max_context) that is demand-mapped state
+  /// (ResourceClaim's demand_mapped_state_bytes for one session of that
+  /// context). Defaults to ResourceClaim's, which is made for
+  /// Descriptor().max_context.
+  [[nodiscard]] virtual std::optional<std::size_t> SessionDemandMappedBytes(
+      std::uint32_t max_context) const {
+    (void)max_context;
+    return ResourceClaim().demand_mapped_state_bytes;
+  }
   virtual void ReconcileComponentState(TextRunnerState&, std::size_t) const = 0;
   [[nodiscard]] virtual bool HasDecodeFrontier(const TextRunnerState&) const {
     return true;
