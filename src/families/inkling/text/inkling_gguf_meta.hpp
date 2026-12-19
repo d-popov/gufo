@@ -23,6 +23,7 @@ struct TokenizerData {
   std::vector<std::string> merges;  // "left right"
   std::optional<std::uint32_t> eos_id;
   std::optional<std::uint32_t> eot_id;
+  std::optional<std::uint32_t> eom_id;
   std::optional<std::uint32_t> bos_id;
   std::optional<std::uint32_t> pad_id;
   bool add_bos{false};

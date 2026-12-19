@@ -70,6 +70,8 @@ std::unique_ptr<Tokenizer> Tokenizer::Create(const TokenizerData& d,
   };
   if (d.model != "gpt2")
     return fail("tokenizer.ggml.model is '" + d.model + "', expected gpt2");
+  if (!d.pre.empty() && d.pre != "inkling2")
+    return fail("tokenizer.ggml.pre is '" + d.pre + "', expected inkling2");
   if (d.tokens.empty())
     return fail("empty vocabulary");
   if (d.token_types.size() != d.tokens.size())
@@ -129,12 +131,23 @@ std::unique_ptr<Tokenizer> Tokenizer::Create(const TokenizerData& d,
     t->merges_.emplace(key, Merge{static_cast<std::uint32_t>(i),
                                   c->second});  // first (lowest rank) wins
   }
+  for (const auto& id : {d.eos_id, d.eot_id, d.eom_id, d.pad_id, d.bos_id})
+    if (id && *id >= n)
+      return fail("special token id " + std::to_string(*id) +
+                  " is outside the vocabulary");
   if (d.eos_id)
     t->eos_ = *d.eos_id;
   else if (d.eot_id)
     t->eos_ = *d.eot_id;
   if (d.pad_id)
     t->pad_ = *d.pad_id;
+  if (d.bos_id)
+    t->bos_ = *d.bos_id;
+  t->add_bos_ = d.add_bos && d.bos_id.has_value();
+  for (const auto& id : {d.eos_id, d.eot_id, d.eom_id})
+    if (id &&
+        std::find(t->stops_.begin(), t->stops_.end(), *id) == t->stops_.end())
+      t->stops_.push_back(*id);
   return t;
 }
 
