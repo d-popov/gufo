@@ -24,6 +24,12 @@
         "testing"
       ],
       "role": "test"
+    },
+    "muse_glimmer_tokenizer_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
     }
   },
   "production_paths": {
