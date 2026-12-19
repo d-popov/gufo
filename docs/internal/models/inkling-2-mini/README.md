@@ -406,8 +406,8 @@ Exact, not done yet:
 
 Kept on purpose:
 
-- **Unicode tables.** The pre-tokenizer's tables (`text/unicode_tables.cpp`)
-  are Unicode 16.0, as the tokenizer goldens. ICU (Unicode 17.0), which the
+- **Unicode tables.** The pre-tokenizer's tables
+  (`src/families/inkling/text/inkling_unicode_tables.cpp`) are Unicode 16.0, as the tokenizer goldens. ICU (Unicode 17.0), which the
   Qwen tokenizers use, classifies 4,700 code points differently (newly
   assigned ones, and U+0295 as Lo instead of Ll), so switching would change
   tokenization.

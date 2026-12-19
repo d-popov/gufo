@@ -11,7 +11,7 @@ namespace gufo::core {
 class GgufReader;
 }
 
-namespace inkling2::text {
+namespace inkling::text {
 
 struct TokenizerData {
   std::string model;  // tokenizer.ggml.model ("gpt2")
@@ -41,4 +41,4 @@ struct TokenizerData {
                                              TokenizerData* out,
                                              std::string* error);
 
-}  // namespace inkling2::text
+}  // namespace inkling::text

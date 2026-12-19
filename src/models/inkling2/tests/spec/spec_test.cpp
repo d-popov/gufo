@@ -39,9 +39,9 @@
 #include <string>
 #include <vector>
 
+#include "gufo/ext/families/inkling/text/inkling_tokenizer.hpp"
 #include "src/models/inkling2/engine.hpp"
 #include "src/models/inkling2/text/chat_template.hpp"
-#include "src/models/inkling2/text/tokenizer.hpp"
 
 namespace {
 using gufo::models::inkling2::Engine;
@@ -435,7 +435,7 @@ int main(int argc, char** argv) {
   if (!draft.empty()) {
     // a real chat prompt: filler tokens would give the drafter nothing to
     // predict
-    auto tok = inkling2::text::Tokenizer::CreateFromGguf(*reader, &err);
+    auto tok = ::inkling::text::Tokenizer::CreateFromGguf(*reader, &err);
     inkling2::text::PromptTokens pt;
     inkling2::text::RenderOptions ro;
     ro.generation_prefix = inkling2::text::RenderOptions::Prefix::kHeader;

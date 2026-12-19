@@ -2,7 +2,7 @@
 //
 // Built from the GGUF tokenizer metadata (tokens in GPT-2 byte-unicode
 // spelling, merges, token types). Pre-tokenization is the hand-written scanner
-// in pretokenizer.hpp. Encode matches
+// in inkling_pretokenizer.hpp. Encode matches
 // tokenizers.Tokenizer.encode(add_special_tokens =False) of the official
 // tokenizer.json for text with special-token parsing, and tiktoken's
 // encode_ordinary for parse_special=false.
@@ -17,9 +17,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "src/models/inkling2/text/gguf_meta.hpp"
+#include "src/families/inkling/text/inkling_gguf_meta.hpp"
 
-namespace inkling2::text {
+namespace inkling::text {
 
 using TokenId = std::uint32_t;
 inline constexpr TokenId kInvalidToken = 0xFFFFFFFFu;
@@ -112,4 +112,4 @@ private:
 /// that can never complete.
 [[nodiscard]] std::size_t IncompleteUtf8Tail(std::string_view s);
 
-}  // namespace inkling2::text
+}  // namespace inkling::text

@@ -1,12 +1,12 @@
-#include "src/models/inkling2/text/tokenizer.hpp"
+#include "src/families/inkling/text/inkling_tokenizer.hpp"
 
 #include <algorithm>
 #include <array>
 #include <queue>
 
-#include "src/models/inkling2/text/pretokenizer.hpp"
+#include "src/families/inkling/text/inkling_pretokenizer.hpp"
 
-namespace inkling2::text {
+namespace inkling::text {
 
 namespace {
 
@@ -340,4 +340,4 @@ std::string StreamDecoder::Flush() {
   return out;
 }
 
-}  // namespace inkling2::text
+}  // namespace inkling::text

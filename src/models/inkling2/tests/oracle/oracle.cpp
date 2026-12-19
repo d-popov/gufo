@@ -28,8 +28,8 @@
 #include <string>
 #include <vector>
 
+#include "gufo/ext/families/inkling/text/inkling_tokenizer.hpp"
 #include "src/models/inkling2/engine.hpp"
-#include "src/models/inkling2/text/tokenizer.hpp"
 
 namespace {
 constexpr int kTop = 64;
@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
     if (a.n && a.n < ids.size())
       ids.resize(a.n);
   } else {
-    auto tok = inkling2::text::Tokenizer::CreateFromGguf(a.model, &err);
+    auto tok = ::inkling::text::Tokenizer::CreateFromGguf(a.model, &err);
     if (!tok) {
       std::fprintf(stderr, "tokenizer: %s\n", err.c_str());
       return 1;

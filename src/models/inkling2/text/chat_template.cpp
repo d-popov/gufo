@@ -408,7 +408,7 @@ bool RenderChat(const std::vector<Message>& messages,
   return true;
 }
 
-bool RenderAndTokenize(const Tokenizer& tokenizer,
+bool RenderAndTokenize(const ::inkling::text::Tokenizer& tokenizer,
                        const std::vector<Message>& messages,
                        const std::vector<Tool>& tools,
                        const RenderOptions& options, PromptTokens* out,

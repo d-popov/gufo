@@ -1,8 +1,8 @@
 # Inkling 2 Mini model extension.
 
-# Host-only: configuration, probe, weight table and the text front-end
-# (tokenizer, chat template, tool dialect). No HIP, so probes and the text
-# tests run on machines without a GPU.
+# Host-only: configuration, probe, weight table and the text front-end (chat
+# template, tool dialect; the tokenizer is the inkling family's). No HIP, so
+# probes and the text tests run on machines without a GPU.
 gufo_extension_target(
   NAME gufo_inkling2
   SOURCES
@@ -11,16 +11,12 @@ gufo_extension_target(
     probe.cpp
     extension.cpp
     text/chat_template.cpp
-    text/gguf_meta.cpp
     text/json.cpp
-    text/pretokenizer.cpp
-    text/tokenizer.cpp
     text/tool_dialect.cpp
-    text/unicode.cpp
-    text/unicode_tables.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_core
+    gufo_inkling_text
 )
 if(TARGET gufo_inkling2)
   target_include_directories(gufo_inkling2 PUBLIC ${PROJECT_SOURCE_DIR})

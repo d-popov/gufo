@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <string_view>
 
-namespace inkling2::text::unicode {
+namespace inkling::text::unicode {
 
 struct CodepointRange {
   std::uint32_t first;
@@ -46,4 +46,4 @@ struct Decoded {
 };
 [[nodiscard]] Decoded DecodeUtf8(std::string_view s, std::size_t pos) noexcept;
 
-}  // namespace inkling2::text::unicode
+}  // namespace inkling::text::unicode

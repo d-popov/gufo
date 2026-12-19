@@ -39,8 +39,8 @@
 #include <string>
 #include <vector>
 
+#include "gufo/ext/families/inkling/text/inkling_tokenizer.hpp"
 #include "src/models/inkling2/engine.hpp"
-#include "src/models/inkling2/text/tokenizer.hpp"
 
 int main(int argc, char** argv) {
   std::string model, text, ids_in, ctxs = "64,4096", batches, specs, draft,
@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
     ids.resize(raw.size() / 4);
     std::memcpy(ids.data(), raw.data(), ids.size() * 4);
   } else {
-    auto tok = inkling2::text::Tokenizer::CreateFromGguf(model, &err);
+    auto tok = ::inkling::text::Tokenizer::CreateFromGguf(model, &err);
     if (!tok) {
       std::fprintf(stderr, "tokenizer: %s\n", err.c_str());
       return 1;

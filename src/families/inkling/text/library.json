@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "name": "text",
+  "target": "gufo_inkling_text",
+  "kind": "static",
+  "purpose": "Byte-level BPE tokenizer for the inkling2-pre vocabulary (GGUF metadata, pre-tokenizer, Unicode tables) shared by Inkling 2 Mini and Muse Glimmer.",
+  "depends": []
+}
