@@ -1,13 +1,17 @@
-// Inkling 2 byte-level BPE tokenizer (tiktoken-compatible; HF "ignore_merges").
+// Byte-level BPE tokenizer of the inkling2-pre vocabularies
+// (tokenizer.ggml.pre "inkling2": Inkling 2 Mini, Muse Glimmer;
+// tiktoken-compatible, HF "ignore_merges").
 //
 // Built from the GGUF tokenizer metadata (tokens in GPT-2 byte-unicode
-// spelling, merges, token types). Pre-tokenization is the hand-written scanner
-// in pretokenizer.hpp. Encode matches
+// spelling, merges, token types); vocabulary size, control tokens and stop
+// tokens all come from it. Pre-tokenization is the hand-written scanner
+// in inkling_pretokenizer.hpp. Encode matches
 // tokenizers.Tokenizer.encode(add_special_tokens =False) of the official
 // tokenizer.json for text with special-token parsing, and tiktoken's
 // encode_ordinary for parse_special=false.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -17,9 +21,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "src/models/inkling2/text/gguf_meta.hpp"
+#include "src/families/inkling/text/inkling_gguf_meta.hpp"
 
-namespace inkling2::text {
+namespace inkling::text {
 
 using TokenId = std::uint32_t;
 inline constexpr TokenId kInvalidToken = 0xFFFFFFFFu;
@@ -59,7 +63,15 @@ public:
   [[nodiscard]] std::optional<TokenId> FindToken(std::string_view bytes) const;
   [[nodiscard]] TokenId eos_id() const { return eos_; }
   [[nodiscard]] TokenId pad_id() const { return pad_; }
-  [[nodiscard]] bool IsStop(TokenId id) const { return id == eos_; }
+  /// BOS id (kInvalidToken when the GGUF has none) and whether a prompt
+  /// starts with it (tokenizer.ggml.add_bos_token). Encode never adds it.
+  [[nodiscard]] TokenId bos_id() const { return bos_; }
+  [[nodiscard]] bool add_bos() const { return add_bos_; }
+  /// End of generation: the GGUF's eos, eot and eom tokens, as declared.
+  [[nodiscard]] bool IsStop(TokenId id) const {
+    return std::find(stops_.begin(), stops_.end(), id) != stops_.end();
+  }
+  [[nodiscard]] std::span<const TokenId> StopIds() const { return stops_; }
   /// All control-token spellings with their ids (longest first).
   [[nodiscard]] const std::vector<std::pair<std::string, TokenId>>& Specials()
       const {
@@ -89,6 +101,9 @@ private:
   TokenId byte_token_[256]{};
   TokenId eos_{kInvalidToken};
   TokenId pad_{kInvalidToken};
+  TokenId bos_{kInvalidToken};
+  bool add_bos_{false};
+  std::vector<TokenId> stops_;  // distinct, in eos, eot, eom order
 };
 
 /// Incremental detokenizer: holds back an incomplete trailing UTF-8 sequence so
@@ -112,4 +127,4 @@ private:
 /// that can never complete.
 [[nodiscard]] std::size_t IncompleteUtf8Tail(std::string_view s);
 
-}  // namespace inkling2::text
+}  // namespace inkling::text

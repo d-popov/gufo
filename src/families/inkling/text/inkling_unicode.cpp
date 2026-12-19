@@ -1,8 +1,8 @@
-#include "src/models/inkling2/text/unicode.hpp"
+#include "src/families/inkling/text/inkling_unicode.hpp"
 
 #include <array>
 
-namespace inkling2::text::unicode {
+namespace inkling::text::unicode {
 
 namespace {
 const std::array<std::uint8_t, 256>& Latin1Table() {
@@ -72,4 +72,4 @@ Decoded DecodeUtf8(std::string_view s, std::size_t pos) noexcept {
   return {cp, static_cast<std::uint8_t>(need + 1)};
 }
 
-}  // namespace inkling2::text::unicode
+}  // namespace inkling::text::unicode

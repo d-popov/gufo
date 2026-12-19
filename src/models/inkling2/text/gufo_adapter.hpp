@@ -10,10 +10,10 @@
 #include <utility>
 #include <vector>
 
+#include "gufo/ext/families/inkling/text/inkling_tokenizer.hpp"
 #include "gufo/ext/text.hpp"
 #include "src/models/inkling2/text/chat_template.hpp"
 #include "src/models/inkling2/text/json.hpp"
-#include "src/models/inkling2/text/tokenizer.hpp"
 #include "src/models/inkling2/text/tool_dialect.hpp"
 
 namespace inkling2::text::gufo_adapter {
@@ -227,7 +227,7 @@ inline std::size_t GenerationFramingTokens(const g::ChatRequest& request) {
 /// RenderAndTokenize for TextModelRunner. Throws std::invalid_argument with the
 /// template's message when the template would raise.
 inline std::optional<std::vector<g::TextRunnerToken>> RenderAndTokenize(
-    const Tokenizer& tok, const g::ChatRequest& request,
+    const ::inkling::text::Tokenizer& tok, const g::ChatRequest& request,
     const std::vector<std::size_t>* image_counts = nullptr,
     PromptTokens* tokens_out = nullptr) {
   PromptTokens pt;

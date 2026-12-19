@@ -511,6 +511,7 @@ add_subdirectory(src/runtime/distributed)
 # Family libraries come before the model that needs them; they may depend on
 # gufo_core and on each other, never on a model directory.
 add_subdirectory(src/families/qwen)
+add_subdirectory(src/families/inkling)
 # The Qwen family libraries a test or tool links without a Qwen model; they
 # build whatever GUFO_EXTENSIONS selects. GUFO_QWEN_LIBRARIES adds the 27B
 # model when the qwen extension is selected.

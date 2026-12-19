@@ -17,14 +17,15 @@
 #include <sstream>
 #include <string>
 
+#include "gufo/ext/families/inkling/text/inkling_pretokenizer.hpp"
+#include "gufo/ext/families/inkling/text/inkling_tokenizer.hpp"
+#include "gufo/ext/families/inkling/text/inkling_unicode.hpp"
 #include "src/models/inkling2/text/chat_template.hpp"
 #include "src/models/inkling2/text/json.hpp"
-#include "src/models/inkling2/text/pretokenizer.hpp"
-#include "src/models/inkling2/text/tokenizer.hpp"
 #include "src/models/inkling2/text/tool_dialect.hpp"
-#include "src/models/inkling2/text/unicode.hpp"
 
 using namespace inkling2::text;
+using namespace inkling::text;
 
 namespace {
 

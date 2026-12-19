@@ -1,11 +1,11 @@
-#include "src/models/inkling2/text/gguf_meta.hpp"
+#include "src/families/inkling/text/inkling_gguf_meta.hpp"
 
 #include <gufo/ext/gguf_reader.hpp>
 #include <limits>
 #include <string_view>
 #include <variant>
 
-namespace inkling2::text {
+namespace inkling::text {
 
 namespace {
 
@@ -75,6 +75,8 @@ bool ReadTokenizerData(const gufo::core::GgufReader& reader, TokenizerData* out,
     return fail("bad metadata value for tokenizer.ggml.eos_token_id");
   if (!ReadId(reader, "tokenizer.ggml.eot_token_id", &out->eot_id))
     return fail("bad metadata value for tokenizer.ggml.eot_token_id");
+  if (!ReadId(reader, "tokenizer.ggml.eom_token_id", &out->eom_id))
+    return fail("bad metadata value for tokenizer.ggml.eom_token_id");
   if (!ReadId(reader, "tokenizer.ggml.bos_token_id", &out->bos_id))
     return fail("bad metadata value for tokenizer.ggml.bos_token_id");
   if (!ReadId(reader, "tokenizer.ggml.padding_token_id", &out->pad_id))
@@ -107,4 +109,4 @@ bool ReadTokenizerDataFromGguf(const std::string& path, TokenizerData* out,
   return true;
 }
 
-}  // namespace inkling2::text
+}  // namespace inkling::text

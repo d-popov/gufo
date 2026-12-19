@@ -44,6 +44,10 @@ include/gufo/ext/experimental/text_lora.hpp
 include/gufo/ext/experimental/text_tp.hpp
 include/gufo/ext/experimental/tp_communicator.hpp
 include/gufo/ext/experimental/weight_upload.hpp
+include/gufo/ext/families/inkling/text/inkling_gguf_meta.hpp
+include/gufo/ext/families/inkling/text/inkling_pretokenizer.hpp
+include/gufo/ext/families/inkling/text/inkling_tokenizer.hpp
+include/gufo/ext/families/inkling/text/inkling_unicode.hpp
 include/gufo/ext/families/qwen/control_tokens/control_tokens.hpp
 include/gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp
 include/gufo/ext/families/qwen/hip_common/rope.hpp
@@ -126,6 +130,10 @@ src/ext/text_contracts.hpp
 src/ext/text_tp.hpp
 src/ext/tts.hpp
 src/ext/video.hpp
+src/families/inkling/text/inkling_gguf_meta.hpp
+src/families/inkling/text/inkling_pretokenizer.hpp
+src/families/inkling/text/inkling_tokenizer.hpp
+src/families/inkling/text/inkling_unicode.hpp
 src/families/qwen/control_tokens/control_tokens.hpp
 src/families/qwen/draft_vocab/draft_vocab.hpp
 src/families/qwen/hip_common/attention_policy.hpp

@@ -13,8 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "gufo/ext/families/inkling/text/inkling_tokenizer.hpp"
 #include "src/models/inkling2/text/json.hpp"
-#include "src/models/inkling2/text/tokenizer.hpp"
 
 namespace inkling2::text {
 
@@ -124,14 +124,13 @@ struct Rendered {
                               std::string* error);
 
 struct PromptTokens {
-  std::vector<TokenId> ids;
+  std::vector<::inkling::text::TokenId> ids;
   std::vector<std::size_t>
       image_positions;  // token indices of image placeholders
 };
-[[nodiscard]] bool RenderAndTokenize(const Tokenizer& tokenizer,
-                                     const std::vector<Message>& messages,
-                                     const std::vector<Tool>& tools,
-                                     const RenderOptions& options,
-                                     PromptTokens* out, std::string* error);
+[[nodiscard]] bool RenderAndTokenize(
+    const ::inkling::text::Tokenizer& tokenizer,
+    const std::vector<Message>& messages, const std::vector<Tool>& tools,
+    const RenderOptions& options, PromptTokens* out, std::string* error);
 
 }  // namespace inkling2::text

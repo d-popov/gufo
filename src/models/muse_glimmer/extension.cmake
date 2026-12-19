@@ -32,6 +32,19 @@ gufo_extension_target(
     gufo_muse_glimmer
 )
 
+gufo_extension_target(
+  NAME muse_glimmer_tokenizer_test
+  SOURCES
+    tests/glimmer_tokenizer_test.cpp
+  LINK_LIBRARIES
+    gufo_ext_runtime
+    gufo_inkling_text
+)
+if(TARGET muse_glimmer_tokenizer_test)
+  target_compile_definitions(muse_glimmer_tokenizer_test PRIVATE
+    GLIMMER_TOKENIZER_GOLDENS="${GUFO_EXTENSION_BUILD_ROOT}/tests/goldens/glimmer_tokenizer.tsv")
+endif()
+
 if(TARGET muse_glimmer_probe_test)
   add_test(NAME muse_glimmer.probe COMMAND muse_glimmer_probe_test)
   set_tests_properties(muse_glimmer.probe PROPERTIES
@@ -41,5 +54,12 @@ if(TARGET muse_glimmer_gguf_test)
   # Reads the model named by GUFO_MUSE_GLIMMER_MODEL; skipped without it.
   add_test(NAME muse_glimmer.gguf COMMAND muse_glimmer_gguf_test)
   set_tests_properties(muse_glimmer.gguf PROPERTIES
+    LABELS "muse_glimmer;cpu" SKIP_RETURN_CODE 77)
+endif()
+if(TARGET muse_glimmer_tokenizer_test)
+  # llama.cpp token-id goldens over the vocabulary of the model named by
+  # GUFO_MUSE_GLIMMER_MODEL; skipped without it.
+  add_test(NAME muse_glimmer.tokenizer COMMAND muse_glimmer_tokenizer_test)
+  set_tests_properties(muse_glimmer.tokenizer PROPERTIES
     LABELS "muse_glimmer;cpu" SKIP_RETURN_CODE 77)
 endif()

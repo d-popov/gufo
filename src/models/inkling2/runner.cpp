@@ -43,11 +43,11 @@
 #include <thread>
 #include <vector>
 
+#include "gufo/ext/families/inkling/text/inkling_gguf_meta.hpp"
 #include "src/models/inkling2/cache_adapter.hpp"
 #include "src/models/inkling2/draft_policy.hpp"
 #include "src/models/inkling2/engine.hpp"
 #include "src/models/inkling2/image_cache.hpp"
-#include "src/models/inkling2/text/gguf_meta.hpp"
 #include "src/models/inkling2/text/gufo_adapter.hpp"
 #include "src/models/inkling2/vision/vision_encoder.hpp"
 
@@ -393,7 +393,7 @@ class Inkling2Runner final : public g::HipTextModelRunner,
                              public g::TextLoraCapability {
 public:
   Inkling2Runner(std::shared_ptr<Engine> engine,
-                 std::unique_ptr<::inkling2::text::Tokenizer> tok,
+                 std::unique_ptr<::inkling::text::Tokenizer> tok,
                  std::uint32_t max_context, cache::Identity identity,
                  bool durable,
                  std::unique_ptr<vision::VisionEncoder> vision = nullptr,
@@ -801,7 +801,7 @@ public:
     if (!request.tools.empty() &&
         request.tool_choice != g::ChatRequest::ToolChoice::kNone) {
       for (const auto& tool : request.tools) {
-        std::vector<::inkling2::text::TokenId> ids;
+        std::vector<::inkling::text::TokenId> ids;
         tok_->EncodeOrdinary(tool.name, &ids);
         context->call_names.emplace_back(ids.begin(), ids.end());
       }
@@ -878,7 +878,7 @@ public:
   }
   [[nodiscard]] std::string Decode(
       std::span<const g::TextRunnerToken> tokens) const override {
-    return tok_->Decode(std::span<const ::inkling2::text::TokenId>(
+    return tok_->Decode(std::span<const ::inkling::text::TokenId>(
         tokens.data(), tokens.size()));
   }
 
@@ -2485,7 +2485,7 @@ private:
   }
 
   std::shared_ptr<Engine> engine_;
-  std::unique_ptr<::inkling2::text::Tokenizer> tok_;
+  std::unique_ptr<::inkling::text::Tokenizer> tok_;
   std::uint32_t max_context_;
   cache::Identity identity_;
   bool durable_;
@@ -2553,9 +2553,9 @@ cache::Identity BuildIdentity(const ext::TextRunnerOptions& options,
                               const std::string& draft_fingerprint,
                               std::string* error) {
   const auto& c = engine.config();
-  ::inkling2::text::TokenizerData tokenizer;
+  ::inkling::text::TokenizerData tokenizer;
   std::string why;
-  if (!::inkling2::text::ReadTokenizerData(reader, &tokenizer, &why)) {
+  if (!::inkling::text::ReadTokenizerData(reader, &tokenizer, &why)) {
     if (error)
       *error = "inkling2: tokenizer metadata: " + why;
     return {};
@@ -2660,7 +2660,7 @@ std::shared_ptr<ext::TextModelRunner> CreateInkling2TextRunner(
     const std::uint32_t max_context =
         options.max_context ? options.max_context : NativeContext(*reader);
     std::string why;
-    auto tok = ::inkling2::text::Tokenizer::CreateFromGguf(*reader, &why);
+    auto tok = ::inkling::text::Tokenizer::CreateFromGguf(*reader, &why);
     if (!tok) {
       if (error)
         *error = "inkling2: tokenizer: " + why;

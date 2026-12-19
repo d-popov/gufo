@@ -1,10 +1,10 @@
-#include "src/models/inkling2/text/pretokenizer.hpp"
+#include "src/families/inkling/text/inkling_pretokenizer.hpp"
 
 #include <cstdint>
 
-#include "src/models/inkling2/text/unicode.hpp"
+#include "src/families/inkling/text/inkling_unicode.hpp"
 
-namespace inkling2::text {
+namespace inkling::text {
 
 namespace {
 
@@ -219,4 +219,4 @@ void SplitPieces(std::string_view text,
   }
 }
 
-}  // namespace inkling2::text
+}  // namespace inkling::text
