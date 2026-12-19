@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "name": "muse_glimmer",
+  "kind": "library",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "targets": {
+    "gufo_muse_glimmer": {
+      "requires": []
+    },
+    "muse_glimmer_probe_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "muse_glimmer_gguf_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/"
+    ]
+  },
+  "tests": [
+    {
+      "target": "muse_glimmer_probe_test",
+      "ctest": "muse_glimmer\\.probe",
+      "check_pr": true
+    }
+  ],
+  "test_labels": [
+    "muse_glimmer"
+  ]
+}

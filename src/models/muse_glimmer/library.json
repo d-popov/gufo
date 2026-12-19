@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "name": "muse_glimmer",
+  "target": "gufo_muse_glimmer",
+  "kind": "static",
+  "purpose": "Muse Glimmer 1.5 host tier: hyper-parameter configuration, weight binding and GGUF probe.",
+  "consumers": [],
+  "checks": []
+}
