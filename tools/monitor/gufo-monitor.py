@@ -2326,6 +2326,13 @@ def management_module():
     return management
 
 
+def gateway_module():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import gateway
+    return gateway
+
+
 def library_completer(server: Server):
     """The model call a document's digest makes: the admin's chat key and chosen model."""
     library = library_modules()[0]
@@ -3814,6 +3821,10 @@ def parse_args(argv=None):
     parser.add_argument("--bind", default="127.0.0.1",
                         help="listen address, for the monitor and the portal")
     parser.add_argument("--port", type=int, default=8099)
+    parser.add_argument("--gateway-port", type=int,
+                        help="also serve one OpenAI-compatible endpoint on this port (on --bind) that "
+                             "lists the models of every text-model profile and routes each request by "
+                             "its model; off by default")
     parser.add_argument("--poll", type=float, default=1.0, help="poll interval in seconds")
     parser.add_argument("--history", type=float, default=900.0, help="sparkline window, s")
     parser.add_argument("--log-source", default="none",
@@ -3961,6 +3972,20 @@ def main(argv=None) -> int:
     server = Server((args.bind, args.port), monitor, admin, args.secure_cookie, keys, service,
                     chat_key, args.chat_model, chat_store, library, voice, shares, manager)
     server.public_url = settings.get("GUFO_PUBLIC_URL")
+    gateway_server = None
+    if args.gateway_port:
+        module = gateway_module()
+
+        def upstreams():  # --gufo, then every text-model profile's ports
+            ports = manager.text_ports() if manager is not None else []
+            return [args.gufo, *(f"http://127.0.0.1:{port}" for port in ports)]
+
+        try:
+            gateway_server = module.GatewayServer((args.bind, args.gateway_port),
+                                                  module.Gateway(upstreams))
+        except OSError as error:
+            print(f"gufo-monitor: --gateway-port: {error}", file=sys.stderr)
+            return 2
     threads = [threading.Thread(target=monitor.run, args=(server.stop,), daemon=True,
                                 name="poll")]
     if args.log_source != "none":
@@ -3984,6 +4009,11 @@ def main(argv=None) -> int:
     if service is not None:
         threads.append(threading.Thread(target=service.run, args=(server.stop,), daemon=True,
                                         name="billing"))
+    if gateway_server is not None:
+        threads.append(threading.Thread(target=gateway_server.serve_forever, kwargs={"poll_interval": 0.5},
+                                        daemon=True, name="gateway"))
+        print(f"gufo-monitor: one endpoint for every model at http://{args.bind}:{args.gateway_port}/v1",
+              file=sys.stderr)
     for thread in threads:
         thread.start()
     if service is not None:
@@ -3997,6 +4027,9 @@ def main(argv=None) -> int:
         pass
     finally:
         server.stop.set()
+        if gateway_server is not None:
+            gateway_server.shutdown()
+            gateway_server.server_close()
         with monitor.cond:
             monitor.cond.notify_all()
         server.server_close()

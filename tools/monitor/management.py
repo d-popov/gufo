@@ -333,6 +333,12 @@ class Management:
         with self._lock:
             return self._profiles[name]
 
+    def text_ports(self):
+        """The ports of every text-model profile, primary and companion, whether running or not."""
+        with self._lock:
+            return [port for profile in self._profiles.values() if profile["kind"] == "llm"
+                    for port in serving.ports(profile)]
+
     def _conflicts(self, target):
         """Other profiles that publish a port the target needs; they cannot run together."""
         with self._lock:

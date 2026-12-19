@@ -303,6 +303,7 @@ Scripts send the admin token as `X-Admin-Token: <token>` or
 | `--keys-file FILE` | none | the server's `--api-key-file`; enables the API keys section |
 | `--admin-token-file FILE` | `$XDG_CONFIG_HOME/gufo-monitor/admin-token` | admin token, the only way into the monitor: browser sign-in, scripts, keys and accounts; created if missing |
 | `--management-config FILE` | `~/.config/gufo-monitor/management.json` | Models page: downloads and serving profiles; off while the file is missing |
+| `--gateway-port N` | off | one OpenAI-compatible endpoint for every text model ([One endpoint](#one-endpoint-for-every-model)) |
 | `--billing-config FILE` | none | enable the credits portal ([Credits portal](#credits-portal)); needs `--keys-file` |
 | `--env-file FILE` | `.env` next to the script if present, else `$XDG_CONFIG_HOME/gufo-monitor/.env` | settings such as `GUFO_PUBLIC_URL` ([Public URL](#public-url-env)); a missing default file is fine |
 | `--stats-file FILE` | `$XDG_CONFIG_HOME/gufo-monitor/stats.sqlite` | hourly sums for the last 24 h / 7 days tile; created (mode 0600) if missing |
@@ -403,6 +404,24 @@ little RAM is free, so start only combinations that fit.
 
 Downloads run in the background. You can follow their output or cancel a
 download from the job list. Job history is kept until the monitor restarts.
+
+### One endpoint for every model
+
+Each text profile, and each companion model in one, is its own Gufo server
+on its own port. With `--gateway-port N` the monitor also listens on `N`
+(on `--bind`) as one endpoint for all of them. Point a harness at
+`http://127.0.0.1:N/v1`:
+
+- `GET /v1/models` lists the models of `--gufo` and of every text profile's
+  ports, as the request's own key sees them. Stopped servers drop out, and
+  when two servers list the same ID, `--gufo`'s is kept.
+- Every `POST` goes to the server that lists the request's `model`, with the
+  client's `Authorization` unchanged, so each server's per-key model access
+  still applies. Streamed answers pass through event by event. A model no
+  running server lists is a 404 (`model_not_found`).
+
+The endpoint is up only while the monitor runs; the servers' own ports keep
+working without it.
 
 ## Where the numbers come from
 
@@ -947,6 +966,7 @@ stays behind the admin sign-in. Keep Gufo's own port private unless you route it
 node tests/tools/monitor_icons_test.js
 node tests/tools/monitor_auth_test.js
 python3 tests/tools/monitor_test.py
+python3 tests/tools/gateway_test.py
 python3 tests/tools/billing_test.py
 python3 tests/tools/billing_chain_test.py
 python3 tests/tools/library_test.py
