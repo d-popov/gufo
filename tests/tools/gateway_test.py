@@ -10,6 +10,7 @@ import socketserver
 import sys
 import threading
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/monitor"))
@@ -143,6 +144,18 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(response.readline(), b'data: {"n":1}\n')
         self.glimmer.release.set()
         self.assertEqual(response.read(), b'\ndata: {"n":2}\n\ndata: [DONE]\n\n')
+
+    def test_a_stopped_servers_model_is_unknown_once_its_route_is_stale(self):
+        self.assertEqual(self.request("POST", "/v1/chat/completions", {"model": "glimmer"}).status, 200)
+        self.glimmer.shutdown()
+        self.glimmer.server_close()
+        self.servers.remove(self.glimmer)
+        with mock.patch.object(gateway, "ROUTE_TTL", 0.0):
+            response = self.request("POST", "/v1/chat/completions", {"model": "glimmer"})
+            self.assertEqual((response.status, json.loads(response.read())["error"]["code"]),
+                             (404, "model_not_found"))
+            # The rest still routes.
+            self.assertEqual(self.request("POST", "/v1/chat/completions", {"model": "qwen4"}).status, 200)
 
 
 if __name__ == "__main__":

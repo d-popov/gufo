@@ -77,10 +77,14 @@ class Gateway:
             known = self._routes.get(model)
         if known and time.monotonic() - known[1] < ROUTE_TTL:
             return known[0]
-        self.models(authorization)
+        # Only this listing counts: a model no running server lists any more is unknown, not
+        # sent to the server that used to list it.
+        listed = {entry["id"] for entry in self.models(authorization)}
         with self._lock:
-            known = self._routes.get(model)
-        return known[0] if known else None
+            if model not in listed:
+                self._routes.pop(model, None)
+                return None
+            return self._routes[model][0]
 
 
 class GatewayHandler(http.server.BaseHTTPRequestHandler):
