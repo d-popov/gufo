@@ -281,8 +281,8 @@ def _llama_server(raw, runtime, files):
         raise ProfileError("a llama.cpp companion runs without speculative decoding here")
     if len(server["session_classes"]) != 1 or server["sessions"] is not None or server["context"] is not None:
         raise ProfileError("a llama.cpp companion takes exactly one session row: model alias, sessions, context")
-    if server["session_classes"][0]["count"] > 64:
-        raise ProfileError("a llama.cpp companion runs at most 64 sessions")
+    if not 1 <= server["session_classes"][0]["count"] <= 64:
+        raise ProfileError("a llama.cpp companion runs 1 to 64 sessions")
     return {**server, "cache_ram_bytes": None, "max_pending": None, "max_pending_per_client": None,
             "peek_sessions": None}
 

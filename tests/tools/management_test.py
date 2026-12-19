@@ -377,7 +377,9 @@ class ManagementTest(unittest.TestCase):
         for change in ({"speculative": "dflash2", "draft_model": str(self.models / "draft.gguf")},
                        {"session_classes": [{"name": "a", "count": 1, "context": 4096},
                                             {"name": "b", "count": 1, "context": 4096}]},
-                       {"session_classes": [], "sessions": 2, "context": 4096}):
+                       {"session_classes": [], "sessions": 2, "context": 4096},
+                       # Zero sessions would start llama-server with -np 0 -c 0, and its exit would end both models.
+                       {"session_classes": [{"name": "glimmer-1.5", "count": 0, "context": 81920}]}):
             with self.subTest(change), self.assertRaises(management.ManagementError):
                 manager.save_profile({**self.llm("old"), "id": "pair2", "label": "P", "companion": {**companion, **change}})
 
