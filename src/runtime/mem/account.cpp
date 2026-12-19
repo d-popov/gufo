@@ -54,19 +54,19 @@ SessionFit FitSessionClasses(const std::vector<SessionClassBytes>& classes,
   if (all_fit)
     return fit;
   fit.kind = SessionFit::Kind::kRefused;
-  if (widest_demand == 0 || fit.full_sessions == 0 || claimed < fixed_all ||
-      claimed - fixed_all < widest_demand)
+  if (widest_demand == 0 || fit.full_sessions == 0 ||
+      capacity - fixed_all < widest_demand)
     return fit;
   fit.kind = SessionFit::Kind::kShared;
-  fit.cap_bytes = claimed - fixed_all;
+  fit.cap_bytes =
+      std::max(claimed > fixed_all ? claimed - fixed_all : 0, widest_demand);
   return fit;
 }
 
 SessionFit FitSessions(std::size_t sessions, std::size_t session_bytes,
                        std::size_t demand_bytes,
                        std::size_t capacity) noexcept {
-  return FitSessionClasses({{sessions, session_bytes, demand_bytes}},
-                           capacity);
+  return FitSessionClasses({{sessions, session_bytes, demand_bytes}}, capacity);
 }
 
 StateAccount::~StateAccount() {

@@ -8,12 +8,10 @@ namespace gufo::models::qwen4exp::rocm {
 // Executor's per-layer operators: projections, expert routing, the
 // hyper-connection mixers, PLE, linear and full attention, and MoE.
 
-namespace {
-hip::LowRankRegime LoraRegime(std::uint32_t rows) {
+hip::LowRankRegime Executor::LoraRegime(std::uint32_t rows) {
   return MatrixRows(rows) ? hip::LowRankRegime::Matrix
                           : hip::LowRankRegime::SmallRows;
 }
-}  // namespace
 
 bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
                      std::string* error_msg) const {
@@ -572,6 +570,8 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w, const DeviceMixer* next) const {
   const Config& c = config();
   inject_fused_ = nullptr;
+  // The term of the write this combine reads (a fused steering pass).
+  const hip::SteeringTerm steer = std::exchange(steer_, {});
   const bool moe_vec = std::exchange(moe_vec_pending_, false);
   const bool fuse_next =
       next != nullptr && gamma != nullptr && FusedMixer(*next, n_tokens);
@@ -606,7 +606,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
             gamma, s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
             c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
             deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w, res16,
-            res16_live_)) {
+            res16_live_, steer)) {
       inject_fused_ = fused_w;
       if (res16 != nullptr)
         res16_live_ = true;
@@ -641,7 +641,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
         res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn_half,
         s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count, c.rms_eps, stream_,
         defer_now ? s_.hc_defer_w : nullptr, s_.inject,
-        defer_now ? fused_inject : nullptr, read16 ? s_.res16 : nullptr);
+        defer_now ? fused_inject : nullptr, read16 ? s_.res16 : nullptr, steer);
     if (res_deferred_)
       inject_fused_ = fused_inject;
     return;
@@ -651,19 +651,19 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   if (fuse_next) {
     pending_combine_ = {next,      res,           gamma, s_.block_out,
                         s_.inject, inject_parts_, s_.xn, s_.xn_q8_1,
-                        n_tokens,  moe_vec};
+                        n_tokens,  moe_vec,       steer};
     xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
     return;
   }
   if (!MatrixRows(n_tokens) && UnpaddedQ8(c.HcDim()) &&
       HcCombineQ8_1(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn,
                     s_.xn_q8_1, n_tokens, c.hidden_size, c.hc_count, c.rms_eps,
-                    stream_)) {
+                    stream_, steer)) {
     xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
     return;
   }
   HcCombine(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn, n_tokens,
-            c.hidden_size, c.hc_count, c.rms_eps, stream_);
+            c.hidden_size, c.hc_count, c.rms_eps, stream_, false, steer);
 }
 
 bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
@@ -718,6 +718,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                                         : WeightBytes(*mix_next_)) /
             16 * 16;
       }
+      mix.steer = p.steer;
       if (p.moe) {
         mix.moe_out = s_.down_e;
         mix.moe_weights = s_.weights;
@@ -732,25 +733,30 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       const bool vec_rows = n_tokens <= kVecBatch;
       if (!vec_rows)
         mix.mixed_q8 = nullptr;
-      if (!options_.ops->hc_mix_q8_fused(hc_fused_state_, mix, n_tokens,
-                                         stream_)) {
+      if (options_.ops->hc_mix_q8_fused(hc_fused_state_, mix, n_tokens,
+                                        stream_)) {
+        inject_fused_ = nullptr;
+        q8t_src_ = nullptr;
+        half_src_ = nullptr;
+        if (vec_rows)
+          mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
+        inject_parts_ = fused_inject ? HcInjectParts(c.hidden_size) : 1;
+        return inject == nullptr || m.inject.empty() || fused_inject ||
+               Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
+      }
+      // An ops override may decline a steered mix (Qwen4expOps): the combine
+      // and the mixer then run unfused below, as they would without it.
+      if (p.steer.v == nullptr) {
         AssignError(error_msg, "fused HC mixer failed");
         return false;
       }
-      inject_fused_ = nullptr;
-      q8t_src_ = nullptr;
-      half_src_ = nullptr;
-      if (vec_rows)
-        mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
-      inject_parts_ = fused_inject ? HcInjectParts(c.hidden_size) : 1;
-      return inject == nullptr || m.inject.empty() || fused_inject ||
-             Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
     }
     // Another mixer follows after all: run the combine Combine left.
     if (p.moe)
       PendingMoeEpilogue(p.n);
     HcCombineQ8_1(p.res, p.block_out, p.inject, p.inject_parts, p.gamma, p.xn,
-                  p.xn_q8, p.n, c.hidden_size, c.hc_count, c.rms_eps, stream_);
+                  p.xn_q8, p.n, c.hidden_size, c.hc_count, c.rms_eps, stream_,
+                  p.steer);
   }
   // Without `normed` this mixer's grouped norm of res is computed here (F32);
   // otherwise the previous combine produced it, as F16 plus tiled Q8 on the
@@ -1345,8 +1351,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
   // The existing F32 scratch has room for these slightly padded F16 rows.
-  // Only the shapes the padded GEMM takes (DenseF16PaddedStride): a TP=2
-  // rank's half-width projection keeps contiguous rows.
+  // Only the shapes the padded GEMM takes (DenseF16PaddedStride).
   const auto half_stride =
       half_output && !lora ? static_cast<std::uint32_t>(DenseF16PaddedStride(
                                  n_tokens, l.ssm_out.rows, l.ssm_out.cols))
@@ -1462,15 +1467,82 @@ bool Executor::DefaultAttention(
   const std::uint32_t kv_row = heads.AttentionKvDim();
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
+  // A sparse decode pass runs its whole indexer in one launch (see
+  // IndexerDecodeFusedKernel); other passes take the separate launches.
+  const auto small = [](const DeviceTensor& w) {
+    return w.format_state == nullptr &&
+           (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
+            w.type == GgmlType::kBF16);
+  };
+  // Rows projected beforehand (projections_ready: the MTP head's steps and
+  // catch-up, batched passes) take it too: up to eight rows, DenseBatch is
+  // Dense, whose rows the fused projection reproduces.
+  const bool fused_indexer =
+      sparse && s.index_k != nullptr && n_tokens <= kVecBatch &&
+      !MatrixRows(n_tokens) && small(l.indexer_k) && small(l.indexer_q) &&
+      l.indexer_k.type == l.indexer_q.type &&
+      l.indexer_k.rows == c.indexer_head_dim &&
+      l.indexer_q.rows == c.indexer_heads * c.indexer_head_dim &&
+      l.indexer_k.cols == l.indexer_q.cols;
+  const auto launch_indexer = [&](hipStream_t stream) {
+    return IndexerDecodeFused({.wk = l.indexer_k.data,
+                               .wq = l.indexer_q.data,
+                               .type = SmallType(l.indexer_k.type),
+                               .x = x,
+                               .k = l.indexer_k.cols,
+                               .ik = s_.ik,
+                               .iq = s_.iq,
+                               .ring = s.index_k,
+                               .q_gamma = l.indexer_q_norm.f32(),
+                               .k_gamma = l.indexer_k_norm.f32(),
+                               .blocks = s.block_k,
+                               .first_block = first_block,
+                               .start_pos = pos,
+                               .n_tokens = n_tokens,
+                               .heads = c.indexer_heads,
+                               .dim = c.indexer_head_dim,
+                               .ratio = c.compress_ratio,
+                               .rotary_dim = c.rotary_dim,
+                               .theta = c.rope_theta,
+                               .eps = c.rms_eps,
+                               .capacity = index_capacity,
+                               .pool_blocks = pool_grid,
+                               .rope = s.rope,
+                               .yarn = yarn_,
+                               .state = indexer_fused_state_},
+                              stream);
+  };
+  // The fused indexer reads only the layer input and writes only indexer
+  // state (s_.ik, s_.iq, the raw key ring and the pooled blocks), none of
+  // which the attention projections touch. It is a short latency-bound
+  // launch, so where the decode overlap pays (decode_overlap_) it runs on
+  // the side stream beside the projections, joined before the selection.
+  // Rows projected beforehand have nothing for it to overlap.
+  bool indexed = false;
+  bool indexer_side = false;
+  if (fused_indexer && decode_overlap_ && !projections_ready) {
+    if (!Check(hipEventRecord(side_start_, stream_), "indexer fork",
+               error_msg) ||
+        !Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
+               "indexer fork wait", error_msg))
+      return false;
+    indexed = launch_indexer(side_stream_);
+    if (!Check(hipEventRecord(side_done_, side_stream_), "indexer join",
+               error_msg)) {
+      (void)hipStreamSynchronize(side_stream_);
+      return false;
+    }
+    indexer_side = true;
+  }
   bool prepared = false;
   if (!l.attn_qkv.empty()) {
     const bool fused_projection =
         !projections_ready && WideProjections(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
-        l.attn_qkv.rows == (2 * heads.attn + 4) * 256 &&
+        l.attn_qkv.rows == 2 * (heads.attn + heads.attn_kv) * 256 &&
         l.attn_qkv.cols == c.hidden_size && c.MatchGeometry().has_value() &&
-        heads.attn_kv == 2 && heads.attn_dim == 256 && c.rotary_dim == 64 &&
-        !HasMixerInputLora(l);
+        (heads.attn_kv == 2 || heads.attn_kv == 1) && heads.attn_dim == 256 &&
+        c.rotary_dim == 64 && !HasMixerInputLora(l);
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
       prepared = AttentionF16Gemm(
@@ -1478,7 +1550,7 @@ bool Executor::DefaultAttention(
           static_cast<const __half*>(s_.x_half), l.attn_q_norm.f32(),
           l.attn_k_norm.f32(), s_.q, s_.attn_gate, s.k_cache, s.v_cache,
           n_tokens, pos, c.rope_theta, c.rms_eps, heads.attn, c.hidden_size,
-          stream_, s.rope, yarn_);
+          stream_, s.rope, yarn_, heads.attn_kv);
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");
         return false;
@@ -1508,6 +1580,7 @@ bool Executor::DefaultAttention(
                                                    {ToTensor(l.attn_v), s_.v}};
     if (!StageGroup(jobs, {x, n_tokens, 1, nullptr}, n_tokens, error_msg))
       return false;
+    AddMixerInputs(l, x, n_tokens, LoraRegime(n_tokens));
     UnpackQGate(s_.qg, 2 * heads.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, heads.attn, heads.attn_dim, 0, stream_);
   } else {
@@ -1540,48 +1613,17 @@ bool Executor::DefaultAttention(
     StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
   }
 
-  // A sparse decode pass runs its whole indexer in one launch (see
-  // IndexerDecodeFusedKernel); other passes take the separate launches.
-  const auto small = [](const DeviceTensor& w) {
-    return w.format_state == nullptr &&
-           (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
-            w.type == GgmlType::kBF16);
-  };
-  const bool indexed =
-      sparse && s.index_k != nullptr && !projections_ready &&
-      !MatrixRows(n_tokens) && small(l.indexer_k) && small(l.indexer_q) &&
-      l.indexer_k.type == l.indexer_q.type &&
-      l.indexer_k.rows == c.indexer_head_dim &&
-      l.indexer_q.rows == c.indexer_heads * c.indexer_head_dim &&
-      l.indexer_k.cols == l.indexer_q.cols &&
-      IndexerDecodeFused({.wk = l.indexer_k.data,
-                          .wq = l.indexer_q.data,
-                          .type = SmallType(l.indexer_k.type),
-                          .x = x,
-                          .k = l.indexer_k.cols,
-                          .ik = s_.ik,
-                          .iq = s_.iq,
-                          .ring = s.index_k,
-                          .q_gamma = l.indexer_q_norm.f32(),
-                          .k_gamma = l.indexer_k_norm.f32(),
-                          .blocks = s.block_k,
-                          .first_block = first_block,
-                          .start_pos = pos,
-                          .n_tokens = n_tokens,
-                          .heads = c.indexer_heads,
-                          .dim = c.indexer_head_dim,
-                          .ratio = c.compress_ratio,
-                          .rotary_dim = c.rotary_dim,
-                          .theta = c.rope_theta,
-                          .eps = c.rms_eps,
-                          .capacity = index_capacity,
-                          .pool_blocks = pool_grid,
-                          .rope = s.rope,
-                          .yarn = yarn_,
-                          .state = indexer_fused_state_},
-                         stream_);
-  // Raw keys survive only until pooling. The ring holds the initial
-  // pre-budget backlog and a batch, independently for trunk and predictor.
+  if (fused_indexer && !indexer_side)
+    indexed = launch_indexer(stream_);
+  if (indexer_side && !Check(hipStreamWaitEvent(stream_, side_done_, 0),
+                             "indexer join wait", error_msg)) {
+    if (!capturing_)
+      (void)hipStreamSynchronize(side_stream_);
+    return false;
+  }
+  // Raw keys survive only until pooling: every pass pools the blocks it
+  // completes, so between passes the ring holds at most one incomplete block
+  // (and, after a snapshot written before eager pooling, its backlog).
   if (s.index_k != nullptr && !indexed) {
     if (!(projections_ready
               ? DenseBatch(l.indexer_k, x, s_.ik, n_tokens, error_msg)
@@ -1590,6 +1632,13 @@ bool Executor::DefaultAttention(
     }
     StoreRows(s_.ik, s.index_k, n_tokens, c.indexer_head_dim, pos,
               index_capacity, stream_);
+    // Before the budget nothing reads the pooled keys yet; pooling them now
+    // gives the arithmetic of the deferred pool (same rows, same kernel).
+    if (!sparse)
+      PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
+                        first_block, pos, n_tokens, pool_grid, c.compress_ratio,
+                        c.indexer_head_dim, c.rotary_dim, c.rope_theta,
+                        c.rms_eps, index_capacity, stream_, s.rope, yarn_);
   }
   const std::uint32_t* mask = nullptr;
   if (sparse) {
@@ -1841,9 +1890,12 @@ void Executor::BatchAttention(const DeviceLayer& l, std::uint32_t il,
                            base.mixed, base.ik, rows, l.indexer_k.rows,
                            l.indexer_k.cols, stream_);
   StoreRowsBatch(base.ik, rows, c.indexer_head_dim, capacity, table, stream_);
-  // Before the token budget DefaultAttention keeps the raw keys only: no
-  // indexer query, pooling or selection, and a dense sweep.
+  // Before the token budget DefaultAttention pools the completed blocks but
+  // runs no indexer query or selection, and sweeps densely.
   if (!sparse) {
+    PoolIndexerBlocksBatch(l.indexer_k_norm.f32(), sessions, pool_grid,
+                           c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
+                           c.rope_theta, c.rms_eps, capacity, table, stream_);
     AttentionBatch(base.q, nullptr, mask_words_, base.ctx, attn_batch_partials_,
                    kAttnSplits, rows, heads.attn, heads.attn_kv, heads.attn_dim,
                    c.compress_ratio, nullptr, nullptr, 0, c.indexer_top_k,
@@ -1949,8 +2001,23 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       const Executor* executor;
       ~JoinGuard() { (void)executor->JoinSide(nullptr); }
     } join_guard{this};
+    moe_lora_mask_ = 0;
+    moe_lora_rows_ = n_tokens;
     if (!stages_->MoeFfn(StageCtx(&l, n_tokens, error_msg), routing, x, out))
       return false;
+  }
+  if (pass_lora_ && moe_lora_mask_ != kMoeLoraMask) {
+    for (const auto& [slot, name] :
+         {std::pair{kLoraSharedGate, "ffn_gate_shexp"},
+          std::pair{kLoraSharedUp, "ffn_up_shexp"},
+          std::pair{kLoraSharedDown, "ffn_down_shexp"},
+          std::pair{kLoraRoutedDown, "ffn_down_exps"}}) {
+      if (!(moe_lora_mask_ & (1U << slot)) && LoraAt(l, slot)) {
+        AssignError(error_msg,
+                    std::string("MoeFfn skipped text LoRA for ") + name);
+        return false;
+      }
+    }
   }
   // Every trunk layer's experts are split; the draft block is whole.
   if (model_->tp_world_size() > 1 && &l != &model_->mtp() &&
@@ -2047,7 +2114,8 @@ bool Executor::AllReduce(float* data, std::uint32_t rows,
     return true;
   const std::size_t bytes =
       std::size_t{rows} * config().hidden_size * sizeof(float);
-  if (!options_.all_reduce(data, bytes, stream_, error_msg)) {
+  const auto& sum = pair_sums_ ? options_.start_reduce : options_.all_reduce;
+  if (!sum(data, bytes, stream_, error_msg)) {
     if (error_msg != nullptr && error_msg->empty())
       *error_msg = "TP all-reduce failed";
     return false;

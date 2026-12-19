@@ -237,6 +237,9 @@ struct TextRunnerDiskCacheOptions {
   std::size_t shared_prefix_min_tokens{128};
   std::size_t shared_prefix_max_boundaries{4};
   std::size_t min_checkpoint_step_tokens{2048};
+  /// Retire a checkpoint whose last store or restore is older than this, at
+  /// startup and while idle. Zero keeps it until its space is needed.
+  std::chrono::seconds max_age{0};
 };
 
 enum class TextExecutionPlanKind : std::uint8_t {
@@ -1077,6 +1080,8 @@ struct TextDiskCacheConfig {
   std::size_t shared_prefix_min_tokens{128};
   std::size_t shared_prefix_max_boundaries{4};
   std::size_t min_checkpoint_step_tokens{2048};
+  /// TextRunnerDiskCacheOptions::max_age.
+  std::chrono::seconds max_age{0};
 };
 
 struct TextRunnerOptions {

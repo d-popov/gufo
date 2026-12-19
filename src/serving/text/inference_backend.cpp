@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "gufo/ext/text.hpp"
+#include "src/ext/host_budget.hpp"
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/model/prompt_too_long.hpp"
@@ -754,6 +755,7 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
           .disk_cache_bytes = DiskCacheEnabled(disk_cache_config)
                                   ? disk_cache_config.capacity_bytes
                                   : 0,
+          .decode_rows = hooks->TpDecodeRows(),
       };
       std::string control_error;
       if (!pair->control->Handshake(control_config, &control_error,
@@ -761,6 +763,8 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
         SetError(error, "TP handshake failed: " + control_error);
         return false;
       }
+      if (const auto rows = pair->control->decode_rows(); rows != 0)
+        hooks->LimitTpDecodeRows(rows);
       new_state->control = pair->control;
       new_state->tp_requests = std::make_shared<Impl::State::TpRequests>();
       new_state->tp_max_requests =
@@ -810,6 +814,7 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
           .directory = disk_cache_config.directory,
           .capacity_bytes = disk_cache_config.capacity_bytes,
           .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+          .max_age = disk_cache_config.max_age,
       };
     }
     Logger::Info("loader",
@@ -886,6 +891,11 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     max_context = totals.max_context;
     session_count = totals.sessions;
   }
+  // Under a cgroup limit, the first sample is the baseline from which the
+  // host budget tells whether this kernel charges GTT to the cgroup; take it
+  // before weights and session state allocate. Serve, the CLI and tensor
+  // parallel ranks all load here.
+  (void)ext::SampleHostMemory();
   std::shared_ptr<const core::GgufReader> reader;
   const ext::TextProvider* provider = nullptr;
   if (std::error_code ec; std::filesystem::is_directory(model_path, ec)) {
@@ -941,8 +951,10 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, "TP=2 does not serve LoRA adapters yet");
       return false;
     }
+    // Either drafter (MTP, or a draft model such as DSpark) bounds the
+    // pair's cycles; both ranks must agree on it.
     impl_->tp_max_draft_tokens =
-        options.speculative.backend == ext::TextSpeculativeBackend::kMtp
+        options.speculative.backend != ext::TextSpeculativeBackend::kDisabled
             ? options.speculative.max_draft_tokens
             : 0;
     impl_->tp_yarn = enable_yarn;

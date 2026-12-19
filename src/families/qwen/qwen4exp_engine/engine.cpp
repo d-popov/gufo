@@ -6,15 +6,14 @@
 #include <cmath>
 #include <cstring>
 #include <gufo/ext/experimental/device_lora.hpp>
-#include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/host.hpp>
+#include <gufo/ext/host_budget.hpp>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <type_traits>
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
-#include "src/families/qwen/qwen4exp_engine/distributed/tp_all_reduce.hpp"
-#include "src/families/qwen/qwen4exp_engine/distributed/tp_communicator.hpp"
 #include "src/families/qwen/qwen4exp_engine/distributed/tp_partition.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
@@ -28,6 +27,8 @@
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
+#include "src/runtime/distributed/tp_all_reduce.hpp"
+#include "src/runtime/distributed/tp_communicator.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -180,7 +181,8 @@ std::shared_ptr<Model> Model::Load(
     return nullptr;
   }
   m->options_ = options;
-  m->builtin_traversal_ = !weights && !stages;
+  const bool custom_weights = weights != nullptr;
+  m->builtin_traversal_ = !custom_weights && !stages;
   m->source_ = weights ? std::move(weights)
                        : ext::qwen::qwen4exp::CreateGgufWeightSource(
                              std::string(options.traits->display_name()));
@@ -360,9 +362,14 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
   }
   rocm::Executor::Options exec;
-  exec.max_batch = std::min(kWidePrefillChunkTokens + kPrefillTailTokens,
-                            options.max_context);
   exec.narrow_batch = m->PrefillThroughCapacity();
+  // A TP=2 prompt pass is at most two narrow batches, whose exchanges
+  // overlap (Executor::ForwardPair). Both ranks size it alike; one host's
+  // wide passes depend on its free memory.
+  exec.max_batch = options.tp_communicator != nullptr
+                       ? std::min(2 * exec.narrow_batch, options.max_context)
+                       : std::min(kWidePrefillChunkTokens + kPrefillTailTokens,
+                                  options.max_context);
   exec.max_logit_rows =
       m->mtp_weights_ || m->dflash_
           ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
@@ -377,6 +384,13 @@ std::shared_ptr<Model> Model::Load(
   }
   exec.max_context = options.max_context;
   exec.stages = m->stages_.get();
+  exec.stage_hooks = exec.stages->Hooks();
+  m->text_lora_traversal_ =
+      m->builtin_traversal_ ||
+      (exec.stage_hooks & ext::qwen::qwen4exp::kTextAdapters);
+  if (custom_weights && m->text_lora_traversal_)
+    m->weights_->hadamard_folded |=
+        HadamardFoldedOrUnreadable(model_path, m->base_metadata_unreadable_);
   if (m->dflash_) {
     exec.dflash2_layers = m->dflash_->TargetLayers();
     exec.dflash2_mixed = m->dflash_->feature() == Dflash2::Feature::kMixedRead;
@@ -385,8 +399,10 @@ std::shared_ptr<Model> Model::Load(
   exec.ops = options.ops;
   exec.text_lora = m->SupportsTextLora();
   if (options.tp_communicator != nullptr) {
-    auto reduce = distributed::MakeTpAllReduce(options.tp_communicator);
+    auto reduce = gufo::distributed::MakeTpAllReduce(options.tp_communicator);
     exec.all_reduce = std::move(reduce.reduce);
+    exec.start_reduce = std::move(reduce.start);
+    exec.finish_reduce = std::move(reduce.finish);
     exec.reduce_status = std::move(reduce.status);
   }
   m->executor_ =
@@ -427,57 +443,6 @@ std::unique_ptr<Session> Model::CreateSession(core::SessionMode mode,
   return session;
 }
 
-std::vector<std::int32_t> Model::Tokenize(std::string_view text) const {
-  std::vector<std::int32_t> out;
-  for (auto id : tokenizer_->Encode(text)) {
-    out.push_back(static_cast<std::int32_t>(id));
-  }
-  return out;
-}
-
-std::string Model::Decode(std::span<const std::int32_t> tokens) const {
-  std::vector<tokenization::TokenId> ids(tokens.begin(), tokens.end());
-  return tokenizer_->Decode(ids);
-}
-
-std::string Model::TokenText(std::int32_t token) const {
-  return tokenizer_->DecodeTokenCopy(static_cast<tokenization::TokenId>(token));
-}
-
-std::int32_t Model::EosToken() const noexcept {
-  return static_cast<std::int32_t>(tokenizer_->GetEosTokenId());
-}
-
-std::uint8_t Model::TokenShape(std::int32_t token) const {
-  std::call_once(token_shapes_once_, [&] {
-    token_shapes_.resize(VocabSize());
-    for (std::size_t t = 0; t < token_shapes_.size(); ++t) {
-      const std::string text = TokenText(static_cast<std::int32_t>(t));
-      std::uint8_t shape = 0;
-      if (text.find('\n') != std::string::npos)
-        shape |= 1;
-      if (text.find_first_not_of(" \t") == std::string::npos)
-        shape |= 2;
-      token_shapes_[t] = shape;
-    }
-  });
-  return token >= 0 && static_cast<std::size_t>(token) < token_shapes_.size()
-             ? token_shapes_[static_cast<std::size_t>(token)]
-             : 0;
-}
-
-bool Model::IsLineBreakToken(std::int32_t token) const {
-  return (TokenShape(token) & 1) != 0;
-}
-
-bool Model::IsBlankToken(std::int32_t token) const {
-  return (TokenShape(token) & 2) != 0;
-}
-
-bool Model::IsStopToken(std::int32_t token) const noexcept {
-  return tokenizer_->IsStopToken(static_cast<tokenization::TokenId>(token));
-}
-
 std::uint32_t Model::VocabSize() const noexcept {
   return weights_->config.vocab_size;
 }
@@ -493,9 +458,7 @@ std::uint32_t Model::PrefillThroughCapacity() const noexcept {
 std::size_t Model::StepThrough(std::size_t remaining,
                                std::size_t budget) const {
   const std::size_t narrow = PrefillThroughCapacity();
-  // Under TP=2 both ranks keep narrow passes: free memory is local.
   const bool wide = budget > narrow && remaining > narrow &&
-                    options_.tp_communicator == nullptr &&
                     executor_->AcquireWidePasses(remaining);
   return wide ? std::size_t{executor_->pass_rows()} : narrow;
 }
@@ -567,6 +530,51 @@ const Config& Model::config() const noexcept {
   return weights_->config;
 }
 
+void Model::PlaceNgramTable(std::uint64_t host_needed) {
+  if (!ngram_ || ngram_->Resident())
+    return;
+  const auto storage = ngram_->DescribeStorage();
+  const auto table_bytes = ngram_->EncodedBytes();
+  const auto available = ext::HostAvailableBytes();
+  const auto placement =
+      ChooseNgramPlacement(storage, table_bytes, available, host_needed);
+  std::string line =
+      "event=ngram_table device=" + storage.storage.device + " medium=" +
+      std::string(platform::StorageMediumName(storage.storage.medium));
+  if (storage.probe.has_value()) {
+    line +=
+        " probe_median_us=" + std::to_string(storage.probe->median.count()) +
+        " probe_reads=" + std::to_string(storage.probe->reads);
+  }
+  line += " table_bytes=" + std::to_string(table_bytes) +
+          " host_available_bytes=" + std::to_string(available) +
+          " host_needed_bytes=" + std::to_string(host_needed) +
+          " reason=" + std::string(placement.reason);
+  if (!placement.resident) {
+    // On slow storage without room, say what keeps the table on disk.
+    const bool slow = placement.reason == "no_room";
+    line += " resident=false";
+    if (slow)
+      server::Logger::Warn("loader", line);
+    else
+      server::Logger::Info("loader", line);
+    return;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  std::string error;
+  const bool loaded = ngram_->LoadResident(&error);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+  if (!loaded) {
+    server::Logger::Warn("loader",
+                         line + " resident=false error=\"" + error + "\"");
+    return;
+  }
+  server::Logger::Info("loader",
+                       line + " resident=true load_ms=" + std::to_string(ms));
+}
+
 std::size_t Model::ResidentBytes() const noexcept {
   return device_->resident_bytes() + (vision_ ? vision_->ResidentBytes() : 0);
 }
@@ -598,6 +606,10 @@ std::size_t Model::DeferredScratchBytes() const {
 
 void Model::LimitCopyRows(std::uint32_t rows) noexcept {
   executor_->LimitCopyRows(rows);
+}
+
+std::uint32_t Model::MaxCopyRows() const noexcept {
+  return executor_->max_copy_rows();
 }
 
 void Model::SetPrefillYield(std::size_t groups,
@@ -684,6 +696,7 @@ void Session::ResetDraftPolicy() {
   // A fully reused prompt can start decoding without SyncImpl. It still
   // starts a new request: do not inherit a copy cursor or widen its first step.
   lookup_.BeginRequest();
+  view_lookup_.BeginRequest();
   ResetThinkCloseCache();
   copy_rows_ = 0;
   copy_streak_ = 0;
@@ -712,6 +725,7 @@ void Session::ResetImpl(bool reuse_scratch) {
   tokens_.clear();
   ForgetDraftVocab();
   lookup_.Clear();
+  ClearLineView();
   ResetThinkCloseCache();
   hidden_base_ = 0;
   draft_length_.Reset();
@@ -956,6 +970,7 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   tokens_ = std::move(tokens);
   ForgetDraftVocab();
   lookup_.Restore(header.lookup);
+  ClearLineView();
   ResetThinkCloseCache();
   logits_ = std::move(logits);
   hidden_base_ = info.position - info.hidden_rows;
@@ -1089,21 +1104,36 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
       std::max<std::uint32_t>(1, model_->config().compress_ratio);
   // A prompt longer than one narrow pass takes wide passes when the host can
   // spare their scratch (the runner already asked when its step allows it).
-  // Under TP=2 both ranks keep narrow passes: free memory is local.
-  if (prefill && tokens.size() > exec.narrow_batch() &&
-      model_->TpCommunicator() == nullptr)
+  if (prefill && tokens.size() > exec.narrow_batch())
     (void)exec.AcquireWidePasses(tokens.size());
   for (std::size_t off = 0; off < tokens.size();) {
     const auto remaining = tokens.size() - off;
-    const auto capacity = remaining <= exec.pass_rows()
-                              ? std::size_t{exec.pass_rows()}
-                              : model_->PassChunk();
+    auto capacity = remaining <= exec.pass_rows()
+                        ? std::size_t{exec.pass_rows()}
+                        : model_->PassChunk();
+    // A TP rank takes more than one narrow batch only as a paired prompt pass.
+    if (!prefill && model_->TpCommunicator() != nullptr)
+      capacity = std::min<std::size_t>(capacity, exec.narrow_batch());
     std::size_t n = std::min<std::size_t>(capacity, remaining);
     // A following pass starts on a selection block (WmmaCausalAttention).
-    if (const auto end = tokens_.size() + n;
-        prefill && off + n < tokens.size() && end % ratio != 0 &&
-        n > end % ratio)
-      n -= end % ratio;
+    const auto align = [&] {
+      if (const auto end = tokens_.size() + n;
+          prefill && off + n < tokens.size() && end % ratio != 0 &&
+          n > end % ratio)
+        n -= end % ratio;
+    };
+    align();
+    // A TP rank runs a pass wider than one batch only as two batches
+    // (Executor::ForwardPair), whose halves must each fit a batch: a last
+    // pass of nearly two batches from a position off a selection block does
+    // not split so. It then takes one batch now; both ranks decide alike.
+    if (prefill && model_->TpCommunicator() != nullptr &&
+        n > exec.narrow_batch() &&
+        !exec.PairsPass(static_cast<std::uint32_t>(tokens_.size()),
+                        static_cast<std::uint32_t>(n))) {
+      n = exec.narrow_batch();
+      align();
+    }
     // This pass captures boundaries [next_boundary, last_boundary) in place.
     std::size_t last_boundary = next_boundary;
     // True when the pass ends at its only boundary and the live session is
@@ -1331,6 +1361,7 @@ bool Session::SyncImpl(
     return false;
   }
   lookup_.BeginRequest();
+  view_lookup_.BeginRequest();
   ResetThinkCloseCache();
   copy_rows_ = 0;
   copy_streak_ = 0;
@@ -1418,8 +1449,10 @@ struct Session::PendingDecode {
   /// choice rather than a grammar literal.
   float d2_chain{1.0F};
   bool d2_free_last{false};
-  /// Committed index the copied tokens were taken from.
+  /// Committed index the copied tokens were taken from, or with lookup_view
+  /// the index in view_tokens_.
   std::size_t lookup_start{0};
+  bool lookup_view{false};
   /// Identical copy budget in isolated and batched execution; zero on the
   /// request's first speculative step.
   std::size_t lookup_cap{0};
@@ -1495,15 +1528,33 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   if (stop_at_eos && model_->IsStopToken(pending.chain.back())) {
     return false;
   }
-  const auto match =
-      lookup_.Find(tokens_, pending.chain,
-                   pending.sampled || long_match
-                       ? speculative::PromptLookup<>::kSampledMinMatch
-                       : speculative::PromptLookup<>::kMinMatch,
-                   require_resume);
+  auto match = lookup_.Find(tokens_, pending.chain,
+                            pending.sampled || long_match
+                                ? speculative::PromptLookup<>::kSampledMinMatch
+                                : speculative::PromptLookup<>::kMinMatch,
+                            require_resume);
+  // A greedy copy of numbered prompt lines finds them without their numbers;
+  // the longer match wins. Before any neural draft (chain = anchor), a view
+  // copy only resumes one: a diff copying numbered lines marks each line,
+  // and a fresh view match there displaced better MTP drafts.
+  bool view = false;
+  if (!pending.sampled && !view_tokens_.empty()) {
+    const auto viewed = view_lookup_.FindIn(
+        std::span<const std::int32_t>(view_tokens_), tokens_, pending.chain,
+        long_match ? speculative::PromptLookup<>::kSampledMinMatch
+                   : speculative::PromptLookup<>::kMinMatch,
+        [](std::size_t) { return true; },
+        require_resume || pending.chain.size() == 1);
+    if (viewed.length > match.length) {
+      match = viewed;
+      view = true;
+    }
+  }
   if (match.length == 0) {
     return false;
   }
+  if (view)
+    return AppendViewLookup(pending, match.start, stop_at_eos, minimum);
   // A source that ends where the context does repeats it with period
   // context - match.start: past the committed history, the copy continues
   // from the chain and its own proposals. Within a repeated token or short
@@ -1555,8 +1606,33 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   }
   pending.lookup = static_cast<std::uint32_t>(count);
   pending.lookup_start = match.start;
+  pending.lookup_view = false;
   pending.width = pending.chain.size();
   return count != 0;
+}
+
+bool Session::AppendViewLookup(PendingDecode& pending, std::size_t start,
+                               bool stop_at_eos, std::size_t minimum) {
+  // A copy ends with its block (at the separator) or the copy budget.
+  const std::size_t room = pending.lookup_cap - pending.chain.size();
+  std::size_t available = 0;
+  while (available < room && start + available < view_tokens_.size() &&
+         view_tokens_[start + available] >= 0)
+    ++available;
+  if (available < minimum || available == 0)
+    return false;
+  std::size_t count = 0;
+  while (count < available) {
+    const std::int32_t token = view_tokens_[start + count++];
+    pending.chain.push_back(token);
+    if (stop_at_eos && model_->IsStopToken(token))
+      break;
+  }
+  pending.lookup = static_cast<std::uint32_t>(count);
+  pending.lookup_start = start;
+  pending.lookup_view = true;
+  pending.width = pending.chain.size();
+  return true;
 }
 
 std::size_t Session::D2GrammarRows(PendingDecode& pending,
@@ -2097,6 +2173,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // A request's first speculative step copies nothing (see
   // speculative::PromptLookup<>).
   pending->lookup_cap = lookup_.Step(base) ? cap : 0;
+  (void)view_lookup_.Step(base);
   if (pending->lookup_cap != 0) {
     if (sampled) {
       // Sampled requests normally index only their starting prompt. Once the
@@ -2115,6 +2192,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       }
     } else {
       lookup_.Extend(tokens_, false);
+      ExtendLineView();
     }
   }
   // A session decoding alone may verify a copy wider than the MTP
@@ -2475,8 +2553,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
   stats_.lookup += pending.lookup;
   stats_.lookup_accepted += pending.lookup != 0 ? keep - 1 - mtp_accepted : 0;
   if (pending.lookup != 0) {
-    lookup_.Observe(pending.lookup_start, pending.lookup,
-                    keep - 1 - mtp_accepted);
+    (pending.lookup_view ? view_lookup_ : lookup_)
+        .Observe(pending.lookup_start, pending.lookup, keep - 1 - mtp_accepted);
     if (mtp_accepted == mtp_drafts)  // the copy was reached
       copy_trust_ = 0.7F * copy_trust_ +
                     0.3F * static_cast<float>(keep - 1 - mtp_accepted) /

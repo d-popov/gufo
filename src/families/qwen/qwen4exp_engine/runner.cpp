@@ -30,8 +30,6 @@
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/families/qwen/qwen4exp_engine/continuation_adapter.hpp"
 #include "src/families/qwen/qwen4exp_engine/continuation_identity.hpp"
-#include "src/families/qwen/qwen4exp_engine/distributed/rdma_communicator.hpp"
-#include "src/families/qwen/qwen4exp_engine/distributed/tp_communicator.hpp"
 #include "src/families/qwen/qwen4exp_engine/engine.hpp"
 #include "src/families/qwen/qwen4exp_engine/image_context.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
@@ -48,6 +46,8 @@
 #include "src/families/qwen/vision/image_cache.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
 #include "src/runtime/constraint/constraint_error.hpp"
+#include "src/runtime/distributed/pair_communicator.hpp"
+#include "src/runtime/distributed/tp_communicator.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -733,6 +733,13 @@ public:
   [[nodiscard]] std::string TpModelIdentity() const override {
     return tp_model_identity_;
   }
+  // FitCopyRows fitted this rank's width when the runner was made.
+  [[nodiscard]] std::uint32_t TpDecodeRows() const override {
+    return model_->MaxCopyRows();
+  }
+  void LimitTpDecodeRows(std::uint32_t rows) const override {
+    model_->LimitCopyRows(rows);
+  }
   void SetTpModelIdentity(std::string identity) {
     tp_model_identity_ = std::move(identity);
   }
@@ -998,6 +1005,12 @@ public:
 
   [[nodiscard]] TextRunnerNgramRows NgramRows(
       const TextRunnerState& state) const override {
+    if (model_->NgramResident()) {
+      // A resident table serves every gather from memory, so the per-request
+      // accounting would only report memory hits; leave it out of the
+      // request metrics.
+      return {};
+    }
     const auto totals = RequireQwen4expState(state).session().NgramRowTotals();
     return {totals.rows, totals.dedup_rows, totals.cache_hits,
             totals.disk_reads};
@@ -1006,43 +1019,30 @@ public:
   /// Each eight rows of wide copy verification past the first reserve
   /// rollback rows beside the sessions (ResourceClaim). Narrows the width
   /// until `sessions` fit in the free device memory, rather than refusing a
-  /// session count the ordinary verifier width fits. Under TP the width is
-  /// the narrowest one on both ranks, without a fit.
+  /// session count the ordinary verifier width fits. A TP rank fits its own
+  /// memory; the pair then uses the narrower width (LimitTpDecodeRows), since
+  /// it shapes each decode step's exchanges.
   void FitCopyRows(std::size_t sessions) {
-    // Under TP the width shapes each decode step's exchanges, which both
-    // ranks must run alike (text_tp.hpp), and each rank's free memory
-    // differs: use the narrowest width on both. A plan may carry the width
-    // later.
-    if (speculative_ && model_->TpCommunicator() != nullptr) {
-      model_->LimitCopyRows(8);
-      return;
-    }
     std::size_t free_bytes = 0, total_bytes = 0;
     if (!speculative_ ||
         mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess)
       return;
     sessions = std::max<std::size_t>(sessions, 1);
     const auto mode = gufo::core::SessionMode::kSpeculative;
-    const auto fit = [&](std::uint32_t rows) {
+    const auto fit = [&](std::uint32_t rows) -> CopyRowFit {
       model_->LimitCopyRows(rows);
       const std::size_t deferred = model_->DeferredScratchBytes();
       if (free_bytes <= deferred)
-        return mem::SessionFit::Kind::kRefused;
-      return mem::FitSessions(sessions,
-                              model_->SessionBytes(mode, max_context_),
-                              model_->DemandMappedBytes(mode, max_context_),
-                              free_bytes - deferred)
-          .kind;
+        return {.fit = {.kind = mem::SessionFit::Kind::kRefused}};
+      return FitCopyRowWidth(sessions, model_->SessionBytes(mode, max_context_),
+                             model_->DemandMappedBytes(mode, max_context_),
+                             free_bytes - deferred);
     };
-    std::uint32_t rows = rocm::Executor::kWideRows;
-    while (rows > 8 && fit(rows) != mem::SessionFit::Kind::kFits)
-      rows -= 8;
-    // When no width fits every session at full context, the sessions share
-    // their K/V (mem::FitSessions): keep the widest width that allows it.
-    if (fit(rows) != mem::SessionFit::Kind::kFits)
-      for (rows = rocm::Executor::kWideRows;
-           rows > 8 && fit(rows) == mem::SessionFit::Kind::kRefused;)
-        rows -= 8;
+    // Prefer the widest width that fits every session at full context; when
+    // sessions share demand-mapped K/V, keep the widest width that shares from
+    // `full_sessions` alone before falling back to one that dips into the
+    // remainder for a single full context.
+    const std::uint32_t rows = SelectCopyRows(rocm::Executor::kWideRows, fit);
     model_->LimitCopyRows(rows);
   }
 
@@ -1135,7 +1135,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     const std::function<bool(const Model&, bool use_mtp, Fingerprints*,
                              std::string* error)>& fingerprints,
     std::string* error,
-    std::shared_ptr<distributed::TpCommunicator> tp_communicator = nullptr) {
+    std::shared_ptr<gufo::distributed::TpCommunicator> tp_communicator =
+        nullptr) {
   const std::string name(traits.display_name());
   std::uint32_t max_context = options.max_context;
   if (max_context == 0) {
@@ -1246,6 +1247,28 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     tp_identity = "model=" + ids.model + " draft=" + ids.draft +
                   " vision=" + (encoder != nullptr ? encoder->identity() : "");
   }
+  {
+    // The n-gram table may take host memory only beyond the free floor and
+    // what every session claims at full context, so residency never costs a
+    // session or a request. Text adapters registered later are not counted:
+    // their factors may narrow wide copy verification (FitCopyRows).
+    const auto mode = use_mtp || use_dflash
+                          ? gufo::core::SessionMode::kSpeculative
+                          : gufo::core::SessionMode::kAutoregressive;
+    const std::uint64_t sessions =
+        std::max<std::size_t>(1, options.session_count);
+    const std::uint64_t per_session = model->SessionBytes(mode, max_context);
+    const std::uint64_t claimed =
+        per_session > std::numeric_limits<std::uint64_t>::max() / sessions
+            ? std::numeric_limits<std::uint64_t>::max()
+            : per_session * sessions;
+    const std::uint64_t fixed =
+        gufo::mem::HostFreeFloorBytes() + model->DeferredScratchBytes();
+    model->PlaceNgramTable(claimed > std::numeric_limits<std::uint64_t>::max() -
+                                         fixed
+                               ? std::numeric_limits<std::uint64_t>::max()
+                               : claimed + fixed);
+  }
   const auto& runner_ids = disk ? ids : given;
   auto runner = std::make_shared<Qwen4expTextRunner>(
       std::move(model), max_context, use_mtp,
@@ -1264,7 +1287,7 @@ namespace {
 std::shared_ptr<ext::TextModelRunner> CreateGgufRunner(
     const ModelTraits& traits, const rocm::Qwen4expOps& ops,
     const ext::TextRunnerOptions& options,
-    std::shared_ptr<distributed::TpCommunicator> tp_communicator,
+    std::shared_ptr<gufo::distributed::TpCommunicator> tp_communicator,
     std::string* error) {
   std::shared_ptr<const core::GgufReader> reader = options.reader;
   if (!reader) {
@@ -1337,25 +1360,6 @@ std::shared_ptr<ext::TextModelRunner> CreateGgufRunner(
       std::move(tp_communicator));
 }
 
-/// The serving layer's bootstrap as the communicator's.
-class PairBootstrap final : public distributed::TpBootstrap {
-public:
-  explicit PairBootstrap(std::shared_ptr<ext::experimental::TpBootstrap> pair)
-      : pair_(std::move(pair)) {}
-  bool Exchange(std::span<const std::uint8_t> local,
-                std::vector<std::uint8_t>* remote,
-                std::string* error) override {
-    return pair_->Exchange(local, remote, error);
-  }
-  net::Socket watch() const noexcept override {
-    const auto handle = pair_->watch_handle();
-    return handle < 0 ? net::kInvalidSocket : static_cast<net::Socket>(handle);
-  }
-
-private:
-  std::shared_ptr<ext::experimental::TpBootstrap> pair_;
-};
-
 }  // namespace
 
 std::shared_ptr<ext::TextModelRunner> CreateQwen4expTextRunner(
@@ -1376,35 +1380,12 @@ std::shared_ptr<ext::TextModelRunner> CreateQwen4expTpTextRunner(
   if (pair.world_size != 2 || pair.rank > 1 || pair.bootstrap == nullptr)
     return fail(std::string(traits.display_name()) +
                 " runs TP with two ranks over an RDMA communicator");
-  if (pair.rdma_device.empty())
-    return fail("TP=2 requires --tp-rdma-device");
-  int device = 0;
-  if (hipGetDevice(&device) != hipSuccess)
-    return fail("TP=2: no current HIP device");
-  // The communicator watches the bootstrap's connection, which must outlive
-  // it: the pointer the model holds owns both, the communicator going first.
-  struct Transport {
-    std::shared_ptr<PairBootstrap> bootstrap;
-    std::shared_ptr<distributed::TpCommunicator> communicator;
-    ~Transport() { communicator.reset(); }
-  };
-  auto transport = std::make_shared<Transport>();
-  transport->bootstrap = std::make_shared<PairBootstrap>(pair.bootstrap);
-  std::string transport_error;
-  transport->communicator = distributed::CreateRdmaCommunicator(
-      {.rank = pair.rank,
-       .hip_device = device,
-       .rdma_device = pair.rdma_device,
-       .rdma_port = pair.rdma_port,
-       .gid_index = pair.gid_index},
-      *transport->bootstrap, &transport_error);
-  if (transport->communicator == nullptr)
-    return fail("TP=2 communicator: " + transport_error);
+  auto communicator = gufo::distributed::CreatePairCommunicator(pair, error);
+  if (communicator == nullptr)
+    return nullptr;
   server::Logger::Info(
       "tp", "event=tp_communicator rank=" + std::to_string(pair.rank) + " " +
-                transport->communicator->Describe());
-  std::shared_ptr<distributed::TpCommunicator> communicator(
-      transport, transport->communicator.get());
+                communicator->Describe());
   return CreateGgufRunner(traits, ops, options, std::move(communicator), error);
 }
 

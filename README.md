@@ -27,6 +27,8 @@ Windows.
 Gufo supports one model per use case, the best that fits, and checks each one
 against the original before optimizing it. Its cache is built for coding agents
 that resend long conversations, and extensions let you bring your own model.
+A model can also run across [two Strix Halo machines](docs/two-machines.md)
+joined by USB4.
 
 ## Models
 
@@ -105,14 +107,14 @@ Any OpenAI client works with the base URL `http://localhost:8080/v1`: Open
 WebUI, the OpenAI SDKs, Codex and other agents. If the GPU isn't found, see
 [troubleshooting](docs/troubleshooting.md#the-gpu-isnt-found). For the Debian
 or Arch Linux package, Nix, a source build or Windows, see
-[install](docs/install.md).
+[install](docs/install/README.md).
 
 ## Documentation
 
 The documentation is on [gufo.blog/docs](https://gufo.blog/docs), one version
 per release, and in [`docs/`](docs/README.md) for the development version.
 
-- **Get started:** [install](docs/install.md), [models](docs/models/README.md),
+- **Get started:** [install](docs/install/README.md), [models](docs/models/README.md),
   [command line](docs/cli.md), [server API](docs/server.md).
 - **Run it well:** [cache](docs/cache.md),
   [troubleshooting](docs/troubleshooting.md), [benchmarks](docs/benchmarks.md),
@@ -145,10 +147,6 @@ Contributions are welcome: Gufo needs the Strix Halo community to keep
 improving. [CONTRIBUTING.md](CONTRIBUTING.md) explains what belongs in Gufo
 and what belongs in an extension. To add a model without changing Gufo,
 [write an extension](docs/writing-extensions.md).
-
-Community projects built on Gufo include
-[Gufo RDMA for Dual Strix Halo](https://github.com/neuhaus/gufo), which runs
-models across two machines and isn't merged yet.
 
 ## License
 

@@ -487,7 +487,9 @@ add_library(gufo_core STATIC
   src/formats/gguf/cpp/gguf_template_scan.cpp
   src/runtime/constraint/json_constraint.cpp
   src/runtime/constraint/json_constraint_forced.cpp
+  src/runtime/constraint/json_constraint_reasoning.cpp
   src/runtime/constraint/json_tool_syntax.cpp
+  src/runtime/constraint/json_tool_tags.cpp
   src/runtime/constraint/json_schema_lexeme.cpp
   src/runtime/constraint/json_schema_regex.cpp
   src/runtime/lora/text_adapter.cpp
@@ -502,6 +504,9 @@ add_library(gufo_core STATIC
 target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(gufo_core PUBLIC gufo_platform gufo_npu ICU::uc ICU::i18n
   Threads::Threads gufo_json gufo_safetensors gufo_rust PkgConfig::WEBP)
+
+# The TP=2 transport, shared by the families and models that run as a pair.
+add_subdirectory(src/runtime/distributed)
 
 # Family libraries come before the model that needs them; they may depend on
 # gufo_core and on each other, never on a model directory.
@@ -584,7 +589,8 @@ if (ENGINE_ENABLE_HIP)
     ${ROCPRIM_INCLUDE_DIR})
   # `hip_utils.hpp` in the public surface includes hipBLAS.
   target_link_libraries(gufo_ext_hip INTERFACE $<LINK_ONLY:gufo_hip_host>
-    $<LINK_ONLY:gufo_expert_stream_hip> hip::host roc::hipblas)
+    $<LINK_ONLY:gufo_expert_stream_hip> $<LINK_ONLY:gufo_distributed_hip>
+    hip::host roc::hipblas)
 else()
   target_link_libraries(gufo_ext_cache INTERFACE $<LINK_ONLY:gufo_cache>)
 endif()
@@ -871,6 +877,7 @@ if (BUILD_TESTING)
   add_subdirectory(tests/runtime/cache)
   add_subdirectory(tests/runtime/sched)
   add_subdirectory(tests/runtime/mem)
+  add_subdirectory(tests/runtime/distributed)
   add_subdirectory(tests/extensions)
 
   # Opt-in live process-failure checks, never preloaded into hosted tests or
@@ -1597,10 +1604,22 @@ endfunction()
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_docs_test.py)
   set_tests_properties(check_docs_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
 
+  add_test(NAME benchmarks_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/benchmarks_test.py)
+  set_tests_properties(benchmarks_test PROPERTIES LABELS "cpu;docs" TIMEOUT 120)
+
   add_test(NAME check_pr_title_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_pr_title_test.py)
   set_tests_properties(check_pr_title_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
+
+  # Benchmark freshness gate of perf pull requests (tools/ci/check-benchmarks-fresh.py).
+  add_test(NAME check_benchmarks_fresh_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_benchmarks_fresh_test.py)
+  set_tests_properties(check_benchmarks_fresh_test PROPERTIES
+    LABELS "cpu;repository" TIMEOUT 120)
 
   add_test(NAME cache_growth_test
     COMMAND ${Python3_EXECUTABLE}
@@ -2073,6 +2092,14 @@ endfunction()
   set_tests_properties(qwen3_tts_predictor_cpu_test PROPERTIES
     LABELS "cpu;models;qwen3-tts;npu"
     SKIP_RETURN_CODE 77)
+
+  add_executable(qwen3_tts_prefix_cache_test
+    tests/models/qwen3_tts/prefix_cache_test.cpp)
+  target_include_directories(qwen3_tts_prefix_cache_test PRIVATE
+    ${PROJECT_SOURCE_DIR})
+  add_test(NAME qwen3_tts_prefix_cache_test COMMAND qwen3_tts_prefix_cache_test)
+  set_tests_properties(qwen3_tts_prefix_cache_test PROPERTIES
+    LABELS "cpu;models;qwen3-tts")
 
   add_executable(qwen3_tts_audio_test
     tests/models/qwen3_tts/audio_test.cpp)

@@ -151,6 +151,15 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     AssignError(error_msg, "token batch is empty or exceeds the batch limit");
     return false;
   }
+  // Under TP=2 a prompt pass runs as two overlapped batches.
+  const std::uint32_t lead =
+      mode == ForwardMode::kPrefill && checkpoints.empty()
+          ? PairLead(session.position_, n)
+          : 0;
+  if (lead == 0 && pair_.scratch.res != nullptr && n > narrow_batch_) {
+    AssignError(error_msg, "a TP pass exceeds one batch and cannot be paired");
+    return false;
+  }
   // A wide pass runs on the wide scratch set; ReleaseWidePasses() leaves it
   // mapped until the pass is done.
   struct WidePassScope {
@@ -163,14 +172,14 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         executor->wide_pass_running_ = false;
       }
     }
-  } wide_scope{this, n > narrow_batch_};
+  } wide_scope{this, lead == 0 && n > narrow_batch_};
   if (wide_scope.wide) {
     wide_pass_running_ = true;
     const std::size_t set = scratch_arena_->mapped_set();
     scratch_rows_ = wide_set_rows_[set];
     UseScratch(wide_sets_[set]);
   }
-  if (n_logits > n || n_logits > options_.max_logit_rows) {
+  if (n_logits > n - lead || n_logits > options_.max_logit_rows) {
     AssignError(error_msg, "requested logit rows exceed the batch or limit");
     return false;
   }
@@ -228,7 +237,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         session.position_ + static_cast<std::uint32_t>(tokens.size());
     session.continuation_hooks_->BeforeWrite(
         false, session.position_, end, session.blocks_,
-        end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
+        c.compress_ratio > 0 ? end / c.compress_ratio : session.blocks_);
   }
   const auto ngram = session.ngram_;
   if (c.ple_layer >= 0) {
@@ -270,6 +279,12 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   control_host_->mtp_blocks = session.mtp_.blocks;
   control_host_->hidden_row = -1;
   control_host_->gdn_keep = session.gdn_pending_.exchange(0);
+  if (lead != 0) {
+    control_host_->gdn_chain = {};
+    pinned_inputs.completed =
+        ForwardPair(session, tokens, lead, n_logits, logits, error_msg);
+    return pinned_inputs.completed;
+  }
   // A decode pass leaves its recurrent state as update rows for the next one
   // (GdnChainWords) and stores it only when the chain is full, or when it
   // rebuilt a wide verification's rollback.
@@ -301,22 +316,41 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const bool sparse = c.compress_ratio > 0 && start_pos + n > c.indexer_top_k;
   const std::uint32_t complete =
       c.compress_ratio > 0 ? (start_pos + n) / c.compress_ratio : 0;
+  // Every pass pools the blocks it completes, before the budget too, so the
+  // raw ring never holds more than one incomplete block between passes.
   const std::uint32_t pool_grid =
-      sparse && complete > session.blocks_ ? complete - session.blocks_ : 0;
-  // Decode-sized batches replay as graphs; a pooling backlog (the first
-  // batch past the budget) needs the wider eager grid. A target under a
-  // request adapter plan runs eagerly.
+      complete > session.blocks_ ? complete - session.blocks_ : 0;
+  // Decode-sized batches replay as graphs; a pooling backlog (a session
+  // restored from a snapshot written before eager pooling) needs the wider
+  // eager grid. A target under a
+  // request adapter plan runs eagerly, unless the plan only steers and its
+  // terms fold into the combines (FusesSteering): those graphs carry key
+  // bit 37 and bake the plan's terms.
   const hip::DeviceLoraPlan* const plan = session.lora_.get();
+  const bool fused_steer = FusesSteering(plan) && plan->SteeringOnly();
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
-  const bool graph = plan == nullptr && !prefill_phase && n <= kVecBatch &&
-                     pool_grid <= graph_pool_grid &&
+  const bool graph = (plan == nullptr || fused_steer) && !prefill_phase &&
+                     n <= kVecBatch && pool_grid <= graph_pool_grid &&
                      session.position_ >= session.VisionLayout().PrefixLength();
   const std::uint64_t key = static_cast<std::uint64_t>(n) |
                             (static_cast<std::uint64_t>(n_logits) << 16) |
                             (static_cast<std::uint64_t>(speculative) << 32) |
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
-                            (std::uint64_t{chain} << 36);
+                            (std::uint64_t{chain} << 36) |
+                            (std::uint64_t{fused_steer} << 37);
+  if (fused_steer &&
+      session.steer_graph_identity_ != plan->SteeringGraphIdentity()) {
+    for (auto it = session.graphs_.begin(); it != session.graphs_.end();) {
+      if ((it->first & (std::uint64_t{1} << 37)) != 0) {
+        (void)hipGraphExecDestroy(it->second);
+        it = session.graphs_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    session.steer_graph_identity_ = plan->SteeringGraphIdentity();
+  }
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
@@ -324,7 +358,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       graph && c.ple_layer > 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
   // The trunk layers apply the plan's updates. LoraAt skips the draft block
   // (Layer::kMtp), so MTP's catch-up at the end of this pass takes none.
-  const PassLora pass_lora{*this, plan};
+  const PassLora pass_lora{*this, plan, true};
   if (first_layer > 0) {
     const auto prefix = [&] {
       return ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
@@ -353,7 +387,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     if (plan != nullptr)
       submission.emplace(*plan, stream_);
     step_prefetch_ = graph && decode_prefetch_ && !speculative && n == 1;
-    if (!Run(session, key, graph, body, error_msg, true, plan == nullptr)) {
+    if (!Run(session, key, graph, body, error_msg, true,
+             plan == nullptr || fused_steer)) {
       return false;
     }
   }
@@ -382,7 +417,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
 
   session.position_ += n;
-  if (sparse) {
+  if (c.compress_ratio > 0) {
     session.blocks_ = complete;
   }
   if (session.mtp_enabled_ && prefill_phase && n > 1) {
@@ -669,19 +704,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  embeddings_ready, checkpoints)) {
       return false;
     }
-    // Both stacked SSM projections consume the same F16 input. Avoid writing
-    // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    // A layer whose mixed read is a drafter feature keeps its F32 copy.
-    const bool half_only =
-        WideProjections(n) && n <= options_.max_batch && l.linear &&
-        !(options_.dflash2_mixed && DflashLayer(il)) &&
-        DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
-        l.ssm_alpha_beta.cols == l.ssm_in.cols && !HasMixerInputLora(l);
-    mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
-    const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject,
-                                n, error_msg, half_only);
-    mix_next_ = nullptr;
-    if (!mixed_ok)
+    if (!MixerInput(l, il, n, normed, error_msg))
       return false;
     // The mixer settled the residual (a decode pass's last combine runs in
     // it) and wrote this layer's mixed read: the drafter's features.
@@ -712,11 +735,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
 
-    const float* next_norm =
-        il + 1 < c.num_layers
-            ? (c.IsPleLayer(il + 1) ? nullptr
-                                    : layers[il + 1].hc_attn.norm.f32())
-            : nullptr;
+    const float* next_norm = NextNorm(il);
     const float* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
     // Cache updates precede the FFN. Without MTP, only requested head rows
@@ -727,44 +746,18 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  il + 1 == c.num_layers && n > needed
                              ? (n - needed) / 128 * 128
                              : 0U;
+    // Each row window's FFN combine reads the mixer write: give every one
+    // the write's steering term.
+    const hip::SteeringTerm mixer_steer = steer_;
     const auto finish = [&](std::uint32_t rows) {
-      defer_residual_ =
-          stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
-      // The wide FFN reads the mix only through its F16 rows (router, routed
-      // experts) and the shared expert's tiled Q8 rows, or its F16 rows
-      // too when its projections are BF16 ones uploaded as F16 (Q8_K_XL):
-      // then the mixer writes F16 rows alone. Shared gate and up updates
-      // read the F32 rows.
-      const bool shexp_half =
-          l.shexp_gate.f16_projection && l.shexp_up.f16_projection &&
-          l.shexp_down.f16_projection && DenseF16Route(l.shexp_gate, rows) &&
-          DenseF16Route(l.shexp_up, rows) && DenseF16Route(l.shexp_down, rows);
-      const bool no_f32 = prefill_phase && defer_residual_ &&
-                          rows <= options_.max_batch &&
-                          l.router.type == GgmlType::kF16 &&
-                          ((l.shexp_gate.type == GgmlType::kQ8_0 &&
-                            l.shexp_up.type == GgmlType::kQ8_0) ||
-                           shexp_half) &&
-                          !HasSharedInputLora(l);
-      Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
-              &l.hc_ffn);
-      mix_next_ = &l.router;
-      const bool mixed_ok =
-          HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
-                no_f32 && shexp_half, no_f32);
-      mix_next_ = nullptr;
+      steer_ = mixer_steer;
       // A decode pass's MoE epilogue runs in the next layer's fused mixer
       // when the combine below joins it.
-      moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&
-                      il + 1 < end_layer &&
-                      FusedMixer(layers[il + 1].hc_attn, rows);
-      const bool moe_ok =
-          mixed_ok && Moe(l, s_.mixed, s_.block_out, rows, error_msg);
-      moe_defer_ok_ = false;
-      if (!moe_ok) {
-        moe_vec_pending_ = false;
+      const bool defer_epilogue = !prefill_phase && next_norm != nullptr &&
+                                  il + 1 < end_layer &&
+                                  FusedMixer(layers[il + 1].hc_attn, rows);
+      if (!FfnOutput(l, rows, defer_epilogue, error_msg))
         return false;
-      }
       // The next layer's attention mixer follows the MoE epilogue.
       if (il + 1 < end_layer)
         Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);
@@ -938,6 +931,64 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
   }
   return true;
+}
+
+bool Executor::MixerInput(const DeviceLayer& l, std::uint32_t il,
+                          std::uint32_t rows, bool normed,
+                          std::string* error_msg) const {
+  // Both stacked SSM projections consume the same F16 input. Avoid writing
+  // unused F32/Q8 copies when the wide mixer can supply that input directly.
+  // A layer whose mixed read is a drafter feature keeps its F32 copy.
+  const bool half_only =
+      WideProjections(rows) && rows <= options_.max_batch && l.linear &&
+      !(options_.dflash2_mixed && DflashLayer(il)) &&
+      DenseF16Route(l.ssm_in, rows) &&
+      l.ssm_alpha_beta.type == GgmlType::kF16 &&
+      l.ssm_alpha_beta.cols == l.ssm_in.cols && !HasMixerInputLora(l);
+  mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
+  const bool ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, rows,
+                        error_msg, half_only);
+  mix_next_ = nullptr;
+  return ok;
+}
+
+bool Executor::FfnOutput(const DeviceLayer& l, std::uint32_t rows,
+                         bool defer_epilogue, std::string* error_msg) const {
+  defer_residual_ = stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
+  // The wide FFN reads the mix only through its F16 rows (router, routed
+  // experts) and the shared expert's tiled Q8 rows, or its F16 rows
+  // too when its projections are BF16 ones uploaded as F16 (Q8_K_XL):
+  // then the mixer writes F16 rows alone. Custom MoeFfn stages and
+  // shared gate and up updates can read the F32 rows directly.
+  const bool shexp_half =
+      l.shexp_gate.f16_projection && l.shexp_up.f16_projection &&
+      l.shexp_down.f16_projection && DenseF16Route(l.shexp_gate, rows) &&
+      DenseF16Route(l.shexp_up, rows) && DenseF16Route(l.shexp_down, rows);
+  const bool no_f32 = default_stages_ && prefill_phase && defer_residual_ &&
+                      rows <= options_.max_batch &&
+                      l.router.type == GgmlType::kF16 &&
+                      ((l.shexp_gate.type == GgmlType::kQ8_0 &&
+                        l.shexp_up.type == GgmlType::kQ8_0) ||
+                       shexp_half) &&
+                      !HasSharedInputLora(l);
+  Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
+          &l.hc_ffn);
+  mix_next_ = &l.router;
+  const bool mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows,
+                              error_msg, no_f32 && shexp_half, no_f32);
+  mix_next_ = nullptr;
+  moe_defer_ok_ = defer_epilogue;
+  const bool ok = mixed_ok && Moe(l, s_.mixed, s_.block_out, rows, error_msg);
+  moe_defer_ok_ = false;
+  if (!ok)
+    moe_vec_pending_ = false;
+  return ok;
+}
+
+const float* Executor::NextNorm(std::uint32_t il) const {
+  return il + 1 < config().num_layers && !config().IsPleLayer(il + 1)
+             ? model_->layers()[il + 1].hc_attn.norm.f32()
+             : nullptr;
 }
 
 bool Executor::ReadLoraStatus(const float* logits, std::uint32_t rows,
@@ -1591,14 +1642,12 @@ std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
   auto h = MakeSnapshotHeader(c, model_->trunk_heads(), session.mtp_enabled_,
                               session);
   h.position = position;
-  h.blocks = c.compress_ratio > 0 && position > c.indexer_top_k
-                 ? position / c.compress_ratio
-                 : session.blocks_;
+  h.blocks =
+      c.compress_ratio > 0 ? position / c.compress_ratio : session.blocks_;
   if (session.mtp_enabled_) {
     h.mtp_position = position - 1;
-    h.mtp_blocks = h.mtp_position > c.indexer_top_k
-                       ? h.mtp_position / c.compress_ratio
-                       : session.mtp_.blocks;
+    h.mtp_blocks = c.compress_ratio > 0 ? h.mtp_position / c.compress_ratio
+                                        : session.mtp_.blocks;
     h.hidden_rows =
         std::min(position - session.position_, options_.max_speculative);
   }
@@ -1633,9 +1682,10 @@ bool Executor::RestoreSnapshot(Session& session,
   const std::uint32_t max_blocks =
       h.compress_ratio == 0 ? 0 : h.position / h.compress_ratio;
   if (h.image_count > h.position || h.position == 0 ||
-      h.position > session.max_context_ || h.blocks > max_blocks ||
+      h.position > session.max_context_ || h.blocks != max_blocks ||
       h.mtp_position > h.position ||
-      h.mtp_blocks > h.mtp_position / h.compress_ratio ||
+      // Every pass pools the blocks it completes (payload version 21).
+      h.mtp_blocks != h.mtp_position / h.compress_ratio ||
       h.mtp_position - h.mtp_blocks * h.compress_ratio >
           session.index_capacity_ ||
       h.hidden_rows > h.position || h.hidden_rows > options_.max_speculative ||
@@ -2226,8 +2276,8 @@ bool Executor::MtpForward(Session& session,
   if (session.continuation_hooks_)
     session.continuation_hooks_->BeforeWrite(
         true, pos, pos + n, session.mtp_.blocks,
-        pos + n > config().indexer_top_k ? (pos + n) / config().compress_ratio
-                                         : session.mtp_.blocks);
+        config().compress_ratio > 0 ? (pos + n) / config().compress_ratio
+                                    : session.mtp_.blocks);
   session.PreserveSnapshots(session.position_, session.mtp_.position);
   ++session.mutation_epoch_;
   session.mtp_.residual_valid = false;
@@ -2241,7 +2291,7 @@ bool Executor::MtpForward(Session& session,
   const auto& c = config();
   const bool sparse = pos + n > c.indexer_top_k;
   const auto complete = (pos + n) / c.compress_ratio;
-  const auto pool = sparse ? complete - session.mtp_.blocks : 0;
+  const auto pool = complete - session.mtp_.blocks;
   const auto graph_pool = n / c.compress_ratio + 1;
   const bool graph = output.trace == nullptr && hidden_source == nullptr &&
                      n <= kVecBatch && pool <= graph_pool &&
@@ -2278,8 +2328,7 @@ bool Executor::MtpForward(Session& session,
   }
   session.mtp_.position = pos + n;
   session.mtp_.residual_valid = !output.kv_only;
-  if (sparse)
-    session.mtp_.blocks = complete;
+  session.mtp_.blocks = complete;
   return true;
 }
 
@@ -2403,13 +2452,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
       return false;
     StoreRows(s_.ik, attn.index_k, n, c.indexer_head_dim,
               &session.control_->mtp_position, capacity, stream_);
-    if (pos + n > c.indexer_top_k) {
-      PoolIndexerBlocks(
-          attn.index_k, l.indexer_k_norm.f32(), attn.block_k,
-          &session.control_->mtp_blocks, &session.control_->mtp_position, n,
-          pool_grid, c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
-          c.rope_theta, c.rms_eps, capacity, stream_, attn.rope, yarn_);
-    }
+    PoolIndexerBlocks(
+        attn.index_k, l.indexer_k_norm.f32(), attn.block_k,
+        &session.control_->mtp_blocks, &session.control_->mtp_position, n,
+        pool_grid, c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
+        c.rope_theta, c.rms_eps, capacity, stream_, attn.rope, yarn_);
     return true;
   }
   if (!l.attn_qkv.empty()) {

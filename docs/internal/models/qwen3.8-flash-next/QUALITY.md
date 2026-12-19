@@ -1,15 +1,25 @@
 # Qwen3.8 Flash-Next quality
 
+## Text LoRA with extension stages, December 15, 2026
+
+On gfx1151 with UD-Q4_K_XL, `qwen38_flash_next_text_lora_test` ran all 300 dense adapter sites through custom stages. With zero B at every site, the frontier logits matched the same stages without an adapter byte for byte after 40 and 1,025 prompt rows and after the next decode step. Separate nonzero adapters for Q, K, V, attention output, GDN QKV, GDN gate, GDN output, shared gate, shared up and shared down each changed logits on a 40-row prefill and when enabled only for decode after an identical stock prefix. With a nonzero adapter, all 3,228,160 logits from a packed batch of 2, 7 and 4 rows matched independent sessions byte for byte.
+
+With native Q8 shared projections and a deferred epilogue, the custom `MoeFfn` read byte-identical F32 inputs on 1,025 rows with and without a zero-scale shared up update. The test rejected omitted, zero-row, partial and duplicate calls for active shared updates, as well as registration without the opt-in or with the folded-base flag set.
+
 ## TP=2 across two hosts, December 2026
 
 With TP=2 each rank computes half of every split block. Its precision
 contract:
 
 - Both ranks run the weight and activation encodings of one host.
+- A rank's half of a split mixer runs one host's prefill kernels.
+  `attention_ops_test`, `projection_ops_test` and `routed_wmma_ops_test`
+  compare a rank's slice with the whole kernel's output bit for bit.
 - Each rank's partial of a split block is F32, and the exchange carries it as
   F32.
-- TP changes the order of the sums over a split block's halves, and fixes
-  MTP copy verification at its narrowest width of 8 rows on both ranks. Each rank
+- Both ranks verify copied MTP tokens at the narrower of their two widths,
+  agreed when they pair.
+- TP changes the order of the sums over a split block's halves. Each rank
   adds its own partial and the peer's, so both ranks add identical operands
   and are bit-identical. Compare the two ranks' records with
   `qwen38_flash_next_tp_probe --record RANK1 --compare RANK0 --exact`.
@@ -17,6 +27,10 @@ contract:
   19-token prompt of `qwen38_flash_next_tp_probe` (UD-Q4_K_XL, MTP Q8_0), the
   largest prefill logit difference is 0.85, and greedy output changes
   formatting at token 12 of the second batch member.
+- A prompt pass runs as two overlapped batches, with the state and output of
+  the same two batches run one after the other. Check it by comparing a probe
+  run with `--prompt-tokens 2048 --prefill-step 1024` and one without the
+  step, with `--exact`.
 
 Against the F32 reference (`qwen38_flash_next_reference_probe`, the same
 prompt's last position):
@@ -324,7 +338,7 @@ needing a pass of its own. `Session::Feed` aligns its own passes the same
 way. An unaligned prefill frontier is not kept as a live continuation;
 decoded frontiers are. `TextRunnerPool::Request::Prefill` asserts that every
 step after a request's first starts aligned. The snapshot payload version
-is 19.
+is 21.
 
 - `component_text_cache_test` checks the planning with a fake runner of
   alignment 4: pass ends 8/16/24/32/41 for a 41-token prompt at budget 10,
