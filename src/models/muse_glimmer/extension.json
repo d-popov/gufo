@@ -24,6 +24,14 @@
         "testing"
       ],
       "role": "test"
+    },
+    "muse_glimmer_template_test": {
+      "requires": ["testing"],
+      "role": "test"
+    },
+    "muse_glimmer_dialect_test": {
+      "requires": ["testing"],
+      "role": "test"
     }
   },
   "production_paths": {
@@ -41,6 +49,16 @@
     {
       "target": "muse_glimmer_probe_test",
       "ctest": "muse_glimmer\\.probe",
+      "check_pr": true
+    },
+    {
+      "target": "muse_glimmer_template_test",
+      "ctest": "muse_glimmer\\.template",
+      "check_pr": true
+    },
+    {
+      "target": "muse_glimmer_dialect_test",
+      "ctest": "muse_glimmer\\.dialect",
       "check_pr": true
     }
   ],

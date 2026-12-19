@@ -9,6 +9,10 @@ gufo_extension_target(
     glimmer_config.cpp
     glimmer_weights.cpp
     glimmer_probe.cpp
+    text/glimmer_chat_template.cpp
+    text/glimmer_python_json.cpp
+    text/glimmer_request.cpp
+    text/glimmer_stream_dialect.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_core
@@ -42,4 +46,25 @@ if(TARGET muse_glimmer_gguf_test)
   add_test(NAME muse_glimmer.gguf COMMAND muse_glimmer_gguf_test)
   set_tests_properties(muse_glimmer.gguf PROPERTIES
     LABELS "muse_glimmer;cpu" SKIP_RETURN_CODE 77)
+endif()
+
+gufo_extension_target(
+  NAME muse_glimmer_template_test
+  SOURCES tests/text/glimmer_template_test.cpp
+  LINK_LIBRARIES gufo_muse_glimmer
+)
+gufo_extension_target(
+  NAME muse_glimmer_dialect_test
+  SOURCES tests/text/glimmer_dialect_test.cpp
+  LINK_LIBRARIES gufo_muse_glimmer
+)
+if(TARGET muse_glimmer_template_test)
+  target_compile_definitions(muse_glimmer_template_test PRIVATE
+    MUSE_GLIMMER_TEXT_GOLDENS_DIR="${GUFO_EXTENSION_BUILD_ROOT}/tests/text/goldens")
+  add_test(NAME muse_glimmer.template COMMAND muse_glimmer_template_test)
+  set_tests_properties(muse_glimmer.template PROPERTIES LABELS "muse_glimmer;cpu")
+endif()
+if(TARGET muse_glimmer_dialect_test)
+  add_test(NAME muse_glimmer.dialect COMMAND muse_glimmer_dialect_test)
+  set_tests_properties(muse_glimmer.dialect PROPERTIES LABELS "muse_glimmer;cpu")
 endif()
