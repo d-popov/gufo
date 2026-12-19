@@ -276,7 +276,8 @@ class Management:
                                "command": serving.command_text(profile, self._runtime)}
                               for profile in profiles],
                  "models": models or [], "jobs": jobs, "files": files, "directories": directories,
-                 "binaries": list(self._runtime["binaries"])}
+                 "binaries": list(self._runtime["binaries"]),
+                 "llama_binaries": list(self._runtime["llama_binaries"])}
         if error:
             state["catalog_error"] = error
         return state

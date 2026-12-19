@@ -33,7 +33,9 @@ MAX_SERVICES = 4
 MAX_EXTRA = 24
 MAX_NUMBER = 1 << 40
 _RUNTIME_KEYS = {"podman", "storage_root", "tmp_dir", "runroot", "image", "repo", "rocm", "keys_dir",
-                 "model_roots", "log_dir", "unit_dir", "binaries"}
+                 "model_roots", "log_dir", "unit_dir", "binaries", "llama_binaries"}
+# The key file a llama.cpp companion checks (`--api-key-file`), in keys_dir: one key per line.
+LLAMA_KEYS = "llama_api_keys"
 _SCAN_DEPTH = 8
 _SCAN_LIMIT = 4000
 _SHARD = re.compile(r"-(\d{5})-of-\d{5}\.gguf$")
@@ -81,6 +83,15 @@ def parse_runtime(data):
             raise ProfileError("binary names must be simple identifiers")
         _path(path, "binary")
     runtime["binaries"] = dict(binaries)
+    # llama.cpp servers a profile may run as its companion, for models Gufo cannot load yet.
+    llama = data.get("llama_binaries", {})
+    if not isinstance(llama, dict):
+        raise ProfileError("llama_binaries must map names to llama-server executables")
+    for name, path in llama.items():
+        if not PROFILE_ID.fullmatch(name) or name in binaries:
+            raise ProfileError("llama_binaries names must be simple identifiers that no Gufo binary uses")
+        _path(path, "llama binary")
+    runtime["llama_binaries"] = dict(llama)
     return runtime
 
 
@@ -246,14 +257,49 @@ def validate_profile(raw, runtime, *, files=True):
     companion = raw.get("companion")
     if companion is not None:
         _fields(companion, _SERVER | {"binary"})
-        if companion.get("binary") not in runtime["binaries"]:
-            raise ProfileError("companion binary must be one of: " + ", ".join(runtime["binaries"]))
-        profile["companion"] = {"binary": companion["binary"], **_llm_server(companion, runtime, files)}
+        binary = companion.get("binary")
+        if binary in runtime["llama_binaries"]:
+            profile["companion"] = {"binary": binary, **_llama_server(companion, runtime, files)}
+        elif binary in runtime["binaries"]:
+            profile["companion"] = {"binary": binary, **_llm_server(companion, runtime, files)}
+        else:
+            raise ProfileError("companion binary must be one of: "
+                               + ", ".join([*runtime["binaries"], *runtime["llama_binaries"]]))
         if profile["companion"]["port"] == profile["port"]:
             raise ProfileError("the companion needs its own port")
     else:
         profile["companion"] = None
     return profile
+
+
+def _llama_server(raw, runtime, files):
+    """A llama.cpp companion: one session row names the model and sizes its sessions, which share
+    one KV pool of count x context tokens (--kv-unified), so one session may use more than its share
+    while the others are short. Gufo's scheduler fields do not apply and stay empty."""
+    server = _llm_server(raw, runtime, files)
+    if server["speculative"] != "none":
+        raise ProfileError("a llama.cpp companion runs without speculative decoding here")
+    if len(server["session_classes"]) != 1 or server["sessions"] is not None or server["context"] is not None:
+        raise ProfileError("a llama.cpp companion takes exactly one session row: model alias, sessions, context")
+    if server["session_classes"][0]["count"] > 64:
+        raise ProfileError("a llama.cpp companion runs at most 64 sessions")
+    return {**server, "cache_ram_bytes": None, "max_pending": None, "max_pending_per_client": None,
+            "peek_sessions": None}
+
+
+def is_llama(profile, runtime):
+    return profile["binary"] in runtime.get("llama_binaries", {})
+
+
+def _llama_args(profile, runtime):
+    row = profile["session_classes"][0]
+    args = ["-m", profile["model"], "--host", "0.0.0.0", "--port", str(profile["port"]),
+            "-c", str(row["count"] * row["context"]), "-np", str(row["count"]), "--kv-unified",
+            "-ngl", "999", "-fa", "on", "--alias", row["name"],
+            "--api-key-file", os.path.join(runtime["keys_dir"], LLAMA_KEYS)]
+    if profile["mmproj"]:
+        args += ["--mmproj", profile["mmproj"]]
+    return args + profile["extra_args"]
 
 
 def unit_name(profile):
@@ -340,6 +386,9 @@ def run_command(profile, runtime):
     for port in ports(profile):
         argv += ["-p", f"127.0.0.1:{port}:{port}"]
     mounts = [runtime["repo"], runtime["rocm"], runtime["keys_dir"], *runtime["model_roots"]]
+    companion = profile.get("companion")
+    if companion and is_llama(companion, runtime):
+        mounts.append(os.path.dirname(runtime["llama_binaries"][companion["binary"]]))
     for path in dict.fromkeys(mounts):
         argv += ["-v", f"{path}:{path}:ro"]
     rocm = runtime["rocm"]
@@ -350,7 +399,15 @@ def run_command(profile, runtime):
     binary = runtime["binaries"][profile["binary"]]
     if profile["kind"] == "llm" and profile["companion"]:
         companion = profile["companion"]
-        follower = "exec " + shlex.join([runtime["binaries"][companion["binary"]], *_llm_args(companion, runtime)])
+        if is_llama(companion, runtime):
+            # llama.cpp loads its ggml libraries from beside the executable.
+            path = runtime["llama_binaries"][companion["binary"]]
+            libraries = f"{os.path.dirname(path)}:{rocm}/lib:{rocm}/lib/rocm_sysdeps/lib:{rocm}/lib/llvm/lib"
+            follower = "exec " + shlex.join(["env", f"LD_LIBRARY_PATH={libraries}", path,
+                                             *_llama_args(companion, runtime)])
+        else:
+            follower = "exec " + shlex.join([runtime["binaries"][companion["binary"]],
+                                             *_llm_args(companion, runtime)])
         return argv + ["sh", "-c", _COMPANION_SCRIPT, "sh", follower, binary, *_llm_args(profile, runtime)]
     if profile["kind"] == "llm":
         return argv + [binary, *_llm_args(profile, runtime)]

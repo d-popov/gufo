@@ -345,7 +345,8 @@ configuration file does, by default `~/.config/gufo-monitor/management.json`;
     "keys_dir": "/home/me/.config/gufo/keys",
     "model_roots": ["/data/llm"],
     "log_dir": "/home/me/.local/state/gufo",
-    "binaries": {"local": "/src/gufo/build/release/gufo", "merged": "/src/gufo/build/release-merge/gufo"}
+    "binaries": {"local": "/src/gufo/build/release/gufo", "merged": "/src/gufo/build/release-merge/gufo"},
+    "llama_binaries": {"llama-13171": "/data/build/llama.cpp/llama-server"}
   }
 }
 ```
@@ -384,6 +385,19 @@ profile**, **Edit** and **Copy** set:
   failed" and could hang the GPU; 135K and 175K tokens passed with 7 GiB;
 - or, for a **speech** profile, up to four `gufo serve asr` and `gufo serve tts`
   servers with their ports and model directories, run in one container.
+
+A text profile can also start a **companion**: a second model in the same
+container, on its own port, started once the first is listening. The container
+ends when either exits, so a companion that fails to load takes the first model
+down too. The companion is normally another `gufo serve llm`. For a model Gufo
+cannot load yet, choose a build from `llama_binaries` (optional) instead: the
+companion is then `llama-server` with its directory mounted read-only, one
+session row (model alias, sessions, context per session) whose sessions share
+one KV pool (`--kv-unified`, so one may use more than its share while the
+others are short), the extra flags (such as `--temp 1.0`), and no speculative
+decoding. It accepts only the keys in `keys_dir/llama_api_keys`, one per line,
+so keep that file to the keys that may use it. Gufo's per-key model limits do
+not apply there.
 
 Model files and directories are offered from the model roots; every path
 must resolve under a model root, so the browser never supplies a command line.

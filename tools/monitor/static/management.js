@@ -522,7 +522,8 @@
     fillOptions($('model-files'), (snapshot.files ?? []).map((file) => file.path));
     fillOptions($('model-dirs'), snapshot.directories ?? []);
     fillOptions($('p-binary'), snapshot.binaries ?? []);
-    fillOptions($('c-binary'), snapshot.binaries ?? []);
+    // A companion may also be a llama.cpp server, for a model Gufo cannot load yet.
+    fillOptions($('c-binary'), [...(snapshot.binaries ?? []), ...(snapshot.llama_binaries ?? [])]);
     updateRows('jobs', jobs, jobRow, enabled);
     updateRows('catalog', models, catalogRow, { enabled: enabled && !catalogError, downloads }, !catalogError);
     if (lastAction) {
