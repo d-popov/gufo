@@ -54,22 +54,29 @@ class Gateway:
         finally:
             connection.close()
 
-    def models(self, authorization: str | None) -> list[dict]:
-        """Every server's listing for this client, merged; the first server to list an ID keeps it."""
+    def _discover(self, authorization: str | None) -> dict[str, tuple[dict, str]]:
+        """Every server's listing for this client, merged by ID (the first server to list an ID
+        keeps it), each with the server that lists it. Updates the shared routes."""
         bases = self.bases()
         if not bases:
-            return []
+            return {}
         with ThreadPoolExecutor(max_workers=len(bases)) as pool:
             listings = list(pool.map(lambda base: self._list_one(base, authorization), bases))
-        merged, now = {}, time.monotonic()
+        found = {}
+        for base, listing in zip(bases, listings):
+            for model in listing or []:
+                if isinstance(model, dict) and isinstance(model.get("id"), str) \
+                        and model["id"] not in found:
+                    found[model["id"]] = (model, base)
+        now = time.monotonic()
         with self._lock:
-            for base, listing in zip(bases, listings):
-                for model in listing or []:
-                    if isinstance(model, dict) and isinstance(model.get("id"), str) \
-                            and model["id"] not in merged:
-                        merged[model["id"]] = model
-                        self._routes[model["id"]] = (base, now)
-        return list(merged.values())
+            for model_id, (_, base) in found.items():
+                self._routes[model_id] = (base, now)
+        return found
+
+    def models(self, authorization: str | None) -> list[dict]:
+        """Every server's listing for this client, merged."""
+        return [model for model, _ in self._discover(authorization).values()]
 
     def route(self, model: str, authorization: str | None) -> str | None:
         """The server that lists `model`, looking again when the last listing is stale."""
@@ -77,14 +84,11 @@ class Gateway:
             known = self._routes.get(model)
         if known and time.monotonic() - known[1] < ROUTE_TTL:
             return known[0]
-        # Only this listing counts: a model no running server lists any more is unknown, not
-        # sent to the server that used to list it.
-        listed = {entry["id"] for entry in self.models(authorization)}
-        with self._lock:
-            if model not in listed:
-                self._routes.pop(model, None)
-                return None
-            return self._routes[model][0]
+        # Only this request's own listing counts: a model no running server lists any more is
+        # unknown, and another request's listing (another key, a newer state) cannot change
+        # the answer. An expired shared route is never used without a new listing.
+        found = self._discover(authorization).get(model)
+        return found[1] if found else None
 
 
 class GatewayHandler(http.server.BaseHTTPRequestHandler):

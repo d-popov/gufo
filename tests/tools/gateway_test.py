@@ -157,6 +157,23 @@ class GatewayTest(unittest.TestCase):
             # The rest still routes.
             self.assertEqual(self.request("POST", "/v1/chat/completions", {"model": "qwen4"}).status, 200)
 
+    def test_another_keys_refresh_between_a_listing_and_its_route_changes_nothing(self):
+        router = self.gateway.gateway
+        discover = router._discover
+        refusals = []
+
+        def interleaved(authorization):
+            found = discover(authorization)
+            if authorization == "Bearer owner":
+                # Another request, whose key does not see qwen4-sub, refreshes right here.
+                refusals.append(router.route("qwen4-sub", "Bearer limited"))
+            return found
+
+        with mock.patch.object(gateway, "ROUTE_TTL", 0.0), \
+                mock.patch.object(router, "_discover", interleaved):
+            self.assertEqual(router.route("qwen4-sub", "Bearer owner"), self.qwen.base)
+        self.assertEqual(refusals, [None])
+
 
 if __name__ == "__main__":
     unittest.main()
