@@ -24,14 +24,17 @@ set(gufo_pr_targets
   qwen4exp_dflash2_policy_test qwen4exp_image_context_test
   qwen4exp_rope_scaling_test qwen4exp_runner_options_test qwen4exp_script_extension_test
   qwen4exp_weight_source_test qwen4exp_mtp_format_reject_test qwen4exp_tp_partition_test
-  distributed_rdma_gid_test distributed_tp_exchange_protocol_test qwen4exp_ngram_test
+  distributed_rdma_cable_test distributed_rdma_gid_test
+  distributed_tp_exchange_protocol_test qwen4exp_ngram_test
   gguf_identity_test gguf_template_scan_test sha256_test
   png_test jpeg_decode_test wav_decode_test audio_decode_test base64_test websocket_frame_test
   http_request_test multipart_test chat_request_test embedding_request_test speech_request_test image_request_test
   heap_placement_test
   admission_memory_test
+  arch_product_test
   platform_publish_test platform_prefault_test platform_mapped_file_test
-  platform_fs_test platform_cpu_topology_test platform_library_test
+  platform_fs_test platform_executable_path_test platform_cpu_topology_test
+  platform_library_test
   platform_storage_medium_test
   platform_rdma_test platform_rdma_abi_test platform_rdma_events_test npu_test npu_host_ops_test
   logit_sampler_test ggml_dequant_test
@@ -49,8 +52,9 @@ set(gufo_pr_targets
   embedding_gemma2_embeddings_api_test embedding_gemma2_image_processor_test
   embedding_gemma2_video_processor_test inkling2_policy_test inkling2_probe_test
   inkling2_text_test loom_package_test loom_runner_logits_test minimax_h3_runtime_test
-  minimax_h3_sampling_test qwen27b_continuation_identity_test qwen27b_continuation_layout_test
-  qwen27b_prefill_groups_test qwen38_flash_next_config_test qwen38_flash_next_continuation_identity_test
+  minimax_h3_sampling_test nemochonk_nano_probe_test nemochonk_nano_text_test
+  qwen27b_continuation_identity_test qwen27b_continuation_layout_test qwen27b_prefill_groups_test
+  qwen38_flash_next_config_test qwen38_flash_next_continuation_identity_test
   qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen3_asr_audio_api_test
   qwen3_asr_config_test qwen3_asr_decode_test qwen3_asr_live_text_test qwen3_reranker_probe_test
   qwen3_reranker_prompt_test qwen3_tts_audio_api_test qwen3_tts_config_test
@@ -92,13 +96,15 @@ list(APPEND gufo_pr_tests
 list(REMOVE_ITEM gufo_pr_tests
   deepseek41flash_chat_template_test deepseek41flash_text_contract_test deepseek41flash_tp_dspark_test
   deepseek41flash_tp_plan_test inkling2_policy_test inkling2_probe_test inkling2_text_test
-  qwen38_flash_next_config_test qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test
-  qwen3_reranker_probe_test qwen3_reranker_prompt_test qwen4_35b_a3b_probe_test)
+  nemochonk_nano_probe_test nemochonk_nano_text_test qwen38_flash_next_config_test
+  qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen3_reranker_probe_test
+  qwen3_reranker_prompt_test qwen4_35b_a3b_probe_test)
 list(APPEND gufo_pr_tests
   "deepseek41flash\.chat_template" "deepseek41flash\.text_contract" "deepseek41flash\.tp_dspark"
   "deepseek41flash\.tp_plan" "inkling2\.policy" "inkling2\.probe" "inkling2\.text"
-  "qwen38_flash_next\.config" "qwen38_flash_next\.mtp_sampling" "qwen38_flash_next\.probe"
-  "qwen3_reranker\.probe" "qwen3_reranker\.prompt" "qwen4_35b_a3b\.probe")
+  "nemochonk_nano\.probe" "nemochonk_nano\.text" "qwen38_flash_next\.config"
+  "qwen38_flash_next\.mtp_sampling" "qwen38_flash_next\.probe" "qwen3_reranker\.probe"
+  "qwen3_reranker\.prompt" "qwen4_35b_a3b\.probe")
 # END GENERATED MODEL CTEST OVERRIDES
 list(APPEND gufo_pr_tests
   gufo_version gufo_help serve_cli_test cli_parity_test eval_http_test functional_runner_test

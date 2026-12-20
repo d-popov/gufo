@@ -293,40 +293,6 @@ public:
   }
 };
 
-inline std::string HostReserveMessage(std::size_t sessions,
-                                      std::size_t requested,
-                                      std::size_t available) {
-  constexpr std::size_t kMiB = std::size_t{1} << 20;
-  return std::to_string(sessions) +
-         (sessions == 1 ? " session leaves " : " sessions leave ") +
-         std::to_string(available / kMiB) +
-         " MiB for the RAM cache above the " +
-         std::to_string(mem::HostReserveBytes() / kMiB) + " MiB host reserve" +
-         (requested
-              ? " (" + std::to_string(requested / kMiB) + " MiB requested)"
-              : std::string()) +
-         ". Use fewer --sessions, a smaller --context, a smaller "
-         "--cache-ram-reserve-bytes, or --cache-ram-bytes off to serve "
-         "without RAM checkpoints";
-}
-
-inline void LogRestoreFailure(std::size_t tokens,
-                              std::exception_ptr error) noexcept {
-  try {
-    std::string reason = "unknown";
-    try {
-      std::rethrow_exception(error);
-    } catch (const std::exception& e) {
-      reason = e.what();
-    } catch (...) {
-    }
-    Logger::Info("cache",
-                 "schema=component-cache-v1 event=restore_failed tokens=" +
-                     std::to_string(tokens) + " reason=" + reason);
-  } catch (...) {
-  }
-}
-
 // The terms behind a claimed host ceiling (the last ceiling sample), with the
 // sample's own ceiling when the claim differs: a runner clamped or raised it,
 // or a later call sampled again (docs/internal/cache.md).
@@ -359,6 +325,40 @@ inline std::string BackingFields(
          bytes(resources.surrendered_backing_bytes) +
          " backing_capacity_bytes=" + bytes(resources.backing_capacity_bytes) +
          " backing_limited=" + (limit ? limit : "none");
+}
+
+inline std::string HostReserveMessage(std::size_t sessions,
+                                      std::size_t requested,
+                                      std::size_t available) {
+  constexpr std::size_t kMiB = std::size_t{1} << 20;
+  return std::to_string(sessions) +
+         (sessions == 1 ? " session leaves " : " sessions leave ") +
+         std::to_string(available / kMiB) +
+         " MiB for the RAM cache above the " +
+         std::to_string(mem::HostReserveBytes() / kMiB) + " MiB host reserve" +
+         (requested
+              ? " (" + std::to_string(requested / kMiB) + " MiB requested)"
+              : std::string()) +
+         ". Use fewer --sessions, a smaller --context, a smaller "
+         "--cache-ram-reserve-bytes, or --cache-ram-bytes off to serve "
+         "without RAM checkpoints";
+}
+
+inline void LogRestoreFailure(std::size_t tokens,
+                              std::exception_ptr error) noexcept {
+  try {
+    std::string reason = "unknown";
+    try {
+      std::rethrow_exception(error);
+    } catch (const std::exception& e) {
+      reason = e.what();
+    } catch (...) {
+    }
+    Logger::Info("cache",
+                 "schema=component-cache-v1 event=restore_failed tokens=" +
+                     std::to_string(tokens) + " reason=" + reason);
+  } catch (...) {
+  }
 }
 
 }  // namespace gufo::server::component_cache_detail

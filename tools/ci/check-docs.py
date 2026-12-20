@@ -24,28 +24,28 @@ REQUIRED_DOC_FILES = [
     "NOTICE",
     "THIRD_PARTY_NOTICES.md",
     "AGENTS.md",
-    "docs/cli.md",
+    "docs/cli/README.md",
     "docs/internal/development.md",
     "docs/internal/releasing.md",
     "docs/models/README.md",
     "docs/install/README.md",
-    "docs/server.md",
+    "docs/server/README.md",
     "docs/internal/testing.md",
     "docs/internal/benchmarks.md",
     "docs/internal/performance.md",
     # BEGIN GENERATED MODEL DOCS
     *[f"docs/models/{model}.md"
       for model in ("deepseek-v4.1-flash", "embeddinggemma-2", "inkling-2-mini",
-                    "loom", "minimax-h3", "qwen-image-2.1",
-                    "qwen3-asr", "qwen3-reranker-0.6b", "qwen3-tts",
-                    "qwen3.8-27b", "qwen3.8-flash-next", "qwen4-35b-a3b",
-                    "yue2")],
+                    "loom", "minimax-h3", "nemochonk-nano",
+                    "qwen-image-2.1", "qwen3-asr", "qwen3-reranker-0.6b",
+                    "qwen3-tts", "qwen3.8-27b", "qwen3.8-flash-next",
+                    "qwen4-35b-a3b", "yue2")],
     *[f"docs/internal/models/{model}/{document}.md"
       for model in ("deepseek-v4.1-flash", "embeddinggemma-2", "inkling-2-mini",
-                    "loom", "minimax-h3", "qwen-image-2.1",
-                    "qwen3-asr", "qwen3-reranker-0.6b", "qwen3-tts",
-                    "qwen3.8-27b", "qwen3.8-flash-next", "qwen4-35b-a3b",
-                    "yue2")
+                    "loom", "minimax-h3", "nemochonk-nano",
+                    "qwen-image-2.1", "qwen3-asr", "qwen3-reranker-0.6b",
+                    "qwen3-tts", "qwen3.8-27b", "qwen3.8-flash-next",
+                    "qwen4-35b-a3b", "yue2")
       for document in ("BENCHMARKS", "QUALITY", "EXPERIMENTS")],
     # END GENERATED MODEL DOCS
 ]

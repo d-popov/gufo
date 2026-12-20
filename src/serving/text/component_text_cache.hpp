@@ -1,6 +1,7 @@
 #ifndef GUFO_SERVER_COMPONENT_TEXT_CACHE_HPP_
 #define GUFO_SERVER_COMPONENT_TEXT_CACHE_HPP_
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 #include "gufo/ext/text.hpp"
 #include "src/ext/host_budget.hpp"
@@ -113,12 +115,17 @@ public:
   using RestoreRunner =
       std::function<void(std::chrono::microseconds inline_estimate,
                          const std::function<void()>& copies)>;
-  ComponentTextCache(std::shared_ptr<TextModelRunner>, std::size_t,
+  ComponentTextCache(std::shared_ptr<TextModelRunner> runner, std::size_t count,
                      std::size_t ram_bytes,
-                     const std::optional<TextRunnerDiskCacheOptions>&,
+                     const std::optional<TextRunnerDiskCacheOptions>& disk,
                      bool automatic_ram = false, std::size_t ceiling_bytes = 0,
                      bool ram_enabled = true,
-                     TextRunnerExpertCacheClaim experts = {});
+                     TextRunnerExpertCacheClaim experts = {},
+                     std::function<std::size_t()> automatic_ram_limit = {})
+      : ComponentTextCache(runner, std::array{TextSessionClass{.count = count}},
+                           ram_bytes, disk, automatic_ram, ceiling_bytes,
+                           ram_enabled, std::move(experts),
+                           std::move(automatic_ram_limit)) {}
   // Named session classes, in slot order. Each class binds its slots to its
   // own adapter and keeps every live frontier, checkpoint and disk
   // publication under its own compatibility identity, so a class reuses
@@ -128,7 +135,8 @@ public:
                      const std::optional<TextRunnerDiskCacheOptions>&,
                      bool automatic_ram = false, std::size_t ceiling_bytes = 0,
                      bool ram_enabled = true,
-                     TextRunnerExpertCacheClaim experts = {});
+                     TextRunnerExpertCacheClaim experts = {},
+                     std::function<std::size_t()> automatic_ram_limit = {});
   ~ComponentTextCache();
   /// Replaces the clock client preferences are judged against.
   void SetTimeForTesting(

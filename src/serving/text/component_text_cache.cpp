@@ -737,11 +737,10 @@ struct ComponentTextCache::Impl {
   cache::ResourceCharge metadata;
 
   // Sizes a streamed model's expert cache once the sessions exist and the
-  // prompt cache committed its backing: what the cache holds plus the host
-  // memory available now, less the runner's headroom and the prompt-cache
-  // budget still to commit (`backing_bytes` beyond what was prepared). The
-  // backing may hold less than it prepares: the log reports what it
-  // committed.
+  // prompt cache committed its backing: what the cache holds plus the memory it
+  // may grow into (Store::AvailableBytes), less the runner's headroom and, in
+  // host memory, the prompt-cache budget still to commit (`pending`, logged
+  // with what the backing committed, which may be less than it prepared).
   void FitExpertCache(const TextRunnerExpertCacheClaim& claim,
                       std::size_t backing_bytes) const {
     if (!claim.store)
@@ -769,8 +768,9 @@ struct ComponentTextCache::Impl {
                                         ? resources->committed_backing_bytes()
                                         : prepared;
     const std::uint64_t cached = claim.store->GetStats().cache_bytes;
-    const std::uint64_t available = ext::HostAvailableBytes();
-    const std::uint64_t keep = claim.headroom_bytes + pending;
+    const std::uint64_t available = claim.store->AvailableBytes();
+    const std::uint64_t keep =
+        claim.headroom_bytes + (claim.store->InDeviceMemory() ? 0 : pending);
     const std::uint64_t grant =
         available > keep ? cached + (available - keep)
                          : cached - std::min(cached, keep - available);
@@ -799,7 +799,8 @@ struct ComponentTextCache::Impl {
        std::span<const TextSessionClass> session_classes, std::size_t ram,
        std::size_t slot_ceiling,
        const std::optional<TextRunnerDiskCacheOptions>& options,
-       bool automatic_ram, bool ram_on, TextRunnerExpertCacheClaim experts)
+       bool automatic_ram, bool ram_on, TextRunnerExpertCacheClaim experts,
+       std::function<std::size_t()> automatic_ram_limit)
       : runner(std::move(runner)),
         // Disk transfers lease one fixed pinned staging buffer: one piece for
         // writes, whose speed a larger piece does not change (#562), and
@@ -979,8 +980,20 @@ struct ComponentTextCache::Impl {
       const auto requested = ram;
       max_bytes = ceiling > staging ? ceiling - staging : 0;
       ram = std::min(ram, max_bytes);
-      if (automatic_ram)
-        ram = std::min(ram, automatic);
+      // A bound from outside this host, asked now that the slots exist: a
+      // TP2 rank 0 waits here for what rank 1's store can hold.
+      const auto outside = automatic_ram && automatic_ram_limit
+                               ? automatic_ram_limit()
+                               : std::numeric_limits<std::size_t>::max();
+      if (automatic_ram) {
+        if (outside < std::min(ram, automatic))
+          Logger::Info("cache",
+                       "schema=component-cache-v1 event=ram_cache_limited "
+                       "automatic_bytes=" +
+                           std::to_string(std::min(ram, automatic)) +
+                           " limit_bytes=" + std::to_string(outside));
+        ram = std::min({ram, automatic, outside});
+      }
       // Within the host ceiling and the limit the slots allocated under. Other
       // charges above the budget are refused here, as without pins.
       limit = std::min(
@@ -993,7 +1006,7 @@ struct ComponentTextCache::Impl {
             max_bytes > borrowable ? max_bytes - borrowable : 0;
         auto own = std::min(requested, own_max);
         if (automatic_ram)
-          own = std::min(own, automatic - borrowable);
+          own = std::min({own, automatic - borrowable, outside});
         const auto own_limit = std::min(
             {SaturatingAdd(own, pinned), own_max, ledger.Limits().ram_bytes});
         own_grant = std::min(own, own_limit > pinned ? own_limit - pinned : 0);
@@ -1020,6 +1033,14 @@ struct ComponentTextCache::Impl {
       // (#1053). An explicit budget below the other charges is the
       // operator's setting, not the host's state.
       const bool host_bound = automatic_ram || ram < requested;
+      const bool outside_bound = automatic_ram && outside < automatic;
+      if (outside_bound && (!granted || limit < charged))
+        throw std::runtime_error(
+            "the TP peer can hold " + std::to_string(outside) +
+            " bytes of prompt cache, below the " + std::to_string(charged) +
+            " bytes this cache already holds for its sessions and metadata: "
+            "free host memory on the peer, or run both ranks with "
+            "--cache-ram-bytes off");
       if (max_bytes < charged || !granted || (limit < charged && host_bound)) {
         Logger::Warn("cache",
                      "schema=component-cache-v1 event=ram_cache_refused "
@@ -2526,22 +2547,15 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
 }
 
 ComponentTextCache::ComponentTextCache(
-    std::shared_ptr<TextModelRunner> runner, std::size_t count, std::size_t ram,
-    const std::optional<TextRunnerDiskCacheOptions>& disk, bool automatic_ram,
-    std::size_t ceiling, bool ram_enabled, TextRunnerExpertCacheClaim experts)
-    : ComponentTextCache(runner,
-                         std::array{TextSessionClass{
-                             .name = {}, .count = count, .max_context = 0}},
-                         ram, disk, automatic_ram, ceiling, ram_enabled,
-                         std::move(experts)) {}
-ComponentTextCache::ComponentTextCache(
     std::shared_ptr<TextModelRunner> runner,
     std::span<const TextSessionClass> classes, std::size_t ram,
     const std::optional<TextRunnerDiskCacheOptions>& disk, bool automatic_ram,
-    std::size_t ceiling, bool ram_enabled, TextRunnerExpertCacheClaim experts)
+    std::size_t ceiling, bool ram_enabled, TextRunnerExpertCacheClaim experts,
+    std::function<std::size_t()> automatic_ram_limit)
     : impl_(std::make_unique<Impl>(std::move(runner), classes, ram,
                                    std::max(ram, ceiling), disk, automatic_ram,
-                                   ram_enabled, experts)) {}
+                                   ram_enabled, experts,
+                                   std::move(automatic_ram_limit))) {}
 ComponentTextCache::DiskMetadataTesting::DiskMetadataTesting(
     std::size_t allowance, std::function<void(cache::DiskStore&)> hook)
     : allowance_bytes(allowance),
