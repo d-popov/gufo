@@ -304,6 +304,7 @@ Scripts send the admin token as `X-Admin-Token: <token>` or
 | `--admin-token-file FILE` | `$XDG_CONFIG_HOME/gufo-monitor/admin-token` | admin token, the only way into the monitor: browser sign-in, scripts, keys and accounts; created if missing |
 | `--management-config FILE` | `~/.config/gufo-monitor/management.json` | Models page: downloads and serving profiles; off while the file is missing |
 | `--gateway-port N` | off | one OpenAI-compatible endpoint for every text model ([One endpoint](#one-endpoint-for-every-model)) |
+| `--gateway-bind ADDRESS` | `--bind` | listen address of the gateway; `0.0.0.0` reaches the LAN while the page and the portal stay on `--bind` |
 | `--billing-config FILE` | none | enable the credits portal ([Credits portal](#credits-portal)); needs `--keys-file` |
 | `--env-file FILE` | `.env` next to the script if present, else `$XDG_CONFIG_HOME/gufo-monitor/.env` | settings such as `GUFO_PUBLIC_URL` ([Public URL](#public-url-env)); a missing default file is fine |
 | `--stats-file FILE` | `$XDG_CONFIG_HOME/gufo-monitor/stats.sqlite` | hourly sums for the last 24 h / 7 days tile; created (mode 0600) if missing |
@@ -408,7 +409,12 @@ gufo-monitor did not generate is never overwritten) and reloads systemd. A
 running profile picks up changes when it is next started. **Start** checks the
 profile's files first, then stops any running profile that publishes one of the
 same ports (a speech profile does not stop a text profile), then starts the
-unit. It never stops an external server. Delete is allowed only for a stopped
+unit. It never stops an external server. **Stop** works in any state, including
+a profile still loading or restarting after a crash, and on a stopped profile
+whose container is still there. It stops the unit, removes the container (which
+runs outside the unit's cgroup, so a stop that times out would otherwise leave
+the server and its memory behind) and reports an error if it still exists.
+Delete is allowed only for a stopped
 profile and removes its unit. Text profiles log to `gufo-llm.log` and speech
 profiles to `gufo-speech.log` in `log_dir`; the previous run is kept as `.1`.
 After systemd starts a profile, the **Serving** section reports actual
@@ -423,8 +429,8 @@ download from the job list. Job history is kept until the monitor restarts.
 
 Each text profile, and each companion model in one, is its own Gufo server
 on its own port. With `--gateway-port N` the monitor also listens on `N`
-(on `--bind`) as one endpoint for all of them. Point a harness at
-`http://127.0.0.1:N/v1`:
+(on `--gateway-bind`, default `--bind`) as one endpoint for all of them.
+Point a harness at `http://127.0.0.1:N/v1`:
 
 - `GET /v1/models` lists the models of `--gufo` and of every text profile's
   ports, as the request's own key sees them. Stopped servers drop out, and
@@ -436,6 +442,11 @@ on its own port. With `--gateway-port N` the monitor also listens on `N`
 
 The endpoint is up only while the monitor runs; the servers' own ports keep
 working without it.
+
+The gateway adds no authentication of its own: each server decides on the key
+it is sent. `--gateway-bind 0.0.0.0` makes the endpoint reachable from the LAN
+while the page, the portal and the admin sign-in stay on `--bind`; use it only
+when the servers behind it require keys.
 
 ## Where the numbers come from
 

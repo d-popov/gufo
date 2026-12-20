@@ -137,7 +137,8 @@
         'Starting replaces any running profile on the same port and may interrupt in-flight requests.');
       restart('Restart', title, enabled && profile.state === 'active' && !profile.disabled_reason,
         `Restart ${title}? It stops and starts again with its saved settings, and in-flight requests are interrupted.`);
-      stop('Stop', title, enabled && running(profile),
+      // A container can outlive its unit (an older unit's stop that timed out): Stop removes it.
+      stop('Stop', title, enabled && (!stopped || profile.container),
         `Stop ${title}? This will take the profile offline and may interrupt in-flight requests.`);
       remove('Delete', title, enabled && stopped, `Delete the profile ${title}? Its systemd unit is removed.`);
     };
