@@ -121,6 +121,7 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
     text.cache_disk_max_age =
         std::chrono::seconds{static_cast<std::chrono::seconds::rep>(
             options.cache_disk_max_age_seconds.value)};
+  text.cache_events = options.cache_events;
   text.log_progress = options.log_progress;
   text.trace_path = Native(options.trace_path);
   text.session_class_specs =

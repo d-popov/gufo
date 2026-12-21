@@ -16,10 +16,11 @@ set(gufo_pr_targets
   cache_streaming_test
   cache_tiered_test
   cache_retention_test
+  cache_checkpoint_events_test
   tp_peer_store_test tp_control_test tp_executor_test tp_serve_options_test
   sched_policy_test
   extension_runtime_test extension_role_test
-  transcribe_cli_test json_test json_parse_test json_write_test json_constraint_test json_schema_test gguf_reader_test gguf_header_test text_lora_test steering_test safetensors_header_test qwen_config_test qwen_draft_vocab_test
+  transcribe_cli_test json_test json_parse_test json_write_test json_constraint_test json_schema_test icu_data_test gguf_reader_test gguf_header_test text_lora_test steering_test safetensors_header_test qwen_config_test qwen_draft_vocab_test
   qwen4exp_continuation_layout_test qwen4exp_dflash2_metadata_test
   qwen4exp_dflash2_policy_test qwen4exp_image_context_test
   qwen4exp_rope_scaling_test qwen4exp_runner_options_test qwen4exp_script_extension_test
@@ -40,6 +41,7 @@ set(gufo_pr_targets
   logit_sampler_test ggml_dequant_test
   generation_parse_test logprobs_test sampling_test sampling_parity_test image_api_test sdapi_test
   openai_chat_test http_server_test http_server_signals_test trace_test
+  cache_events_api_test
   audio_websocket_test audio_asr_result_test audio_buffer_test
   text_generation_scheduler_test layered_prefill_conformance_test
   component_text_cache_test text_model_runner_test
@@ -115,6 +117,7 @@ list(APPEND gufo_pr_tests
   cache_growth_test prune_caches_test hip_ccache_device_test
   generate_infrastructure_test extension_distribution_test
   check_extension_isolation_test check_source_layout_test review_risk_test
+  check_runtime_libraries_test runtime_bundle_test
   extension_isolation_report
   extension_layer_rules_gate
   extension_family_graph_gate extension_metadata_test
@@ -132,7 +135,7 @@ if (WIN32)
   set(gufo_pr_linux_only
     gguf_reader_test gguf_identity_test platform_publish_test
     trace_test http_server_signals_test
-    http_server_test audio_websocket_test
+    http_server_test cache_events_api_test audio_websocket_test
     component_text_cache_test cache_disk_faults_test
     cache_boundary_test sched_boundary_test cache_adapter_test cache_slot_test
     cache_disk_test
