@@ -3,8 +3,8 @@
 Strix Halo (gfx1151), Unsloth `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` revision
 `1491ead8`, llama.cpp `b13171` (Unsloth source commit `7e35f98`), December 19,
 2026. Gufo has a single-session HIP forward pass for Glimmer but no provider
-yet. This page records the llama.cpp reference and how to compare the Gufo
-engine with it; the Gufo parity run against the real weights is pending.
+yet. This page records the llama.cpp reference and the Gufo engine's parity
+with it.
 
 ## Reference dumps
 
@@ -79,6 +79,30 @@ positions). The new operators (adjacent-pair RoPE, the K/V ring store,
 windowed and full attention, the sigmoid gate and the soft cap) match their
 CPU references on synthetic data in `muse_glimmer.kernels`, including passes
 that wrap the 2,112-row ring past 2,048 positions.
+
+`glimmer_compare_dumps.py` refuses dumps of different lengths and a dump whose
+logits were gathered for another reference, so the prefill and decode dumps
+above, both made with `--ref ref.bin`, cannot be compared with each other. For
+that, dump one with the other as its `--ref`.
+
+## Gufo engine against the CPU reference
+
+December 24, 2026, engine `a8415f211`, the same 4,608 tokens. KL is over the
+CPU reference's top 64 plus a tail bucket; lower is better. llama.cpp's ROCm
+build has a mean KL of 1.396e-3 on the same positions (next section).
+
+| Positions | prefill mean KL | prefill max KL | prefill top-1 | decode mean KL | decode max KL | decode top-1 |
+| --- | --- | --- | --- | --- | --- | --- |
+| all | 1.240e-3 | 6.521e-2 | 98.22% | 1.241e-3 | 6.437e-2 | 98.22% |
+| 0–511 | 1.630e-3 | 3.714e-2 | 98.05% | 1.632e-3 | 3.655e-2 | 98.05% |
+| 512–2,047 | 1.011e-3 | 3.045e-2 | 98.76% | 1.011e-3 | 2.977e-2 | 98.76% |
+| 2,048–4,095 | 1.409e-3 | 6.521e-2 | 97.85% | 1.410e-3 | 6.437e-2 | 97.85% |
+| 4,096–4,607 | 8.621e-4 | 6.162e-3 | 98.24% | 8.664e-4 | 6.252e-3 | 98.24% |
+
+A second prefill run wrote an identical dump. The decode dump has no tensor
+capture, and decode has not been compared with prefill directly. The oracle,
+which computes and writes the logits of every position, ran at 154 tok/s
+(prefill) and 9.1 tok/s (decode); it is not a benchmark.
 
 ## CPU reference against llama.cpp ROCm
 

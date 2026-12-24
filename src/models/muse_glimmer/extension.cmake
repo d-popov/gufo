@@ -134,3 +134,13 @@ if(TARGET muse_glimmer_dialect_test)
   add_test(NAME muse_glimmer.dialect COMMAND muse_glimmer_dialect_test)
   set_tests_properties(muse_glimmer.dialect PROPERTIES LABELS "muse-glimmer;cpu")
 endif()
+
+if(BUILD_TESTING)
+  # The parity comparator refuses dumps it cannot compare; skipped without numpy.
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME muse_glimmer.compare_dumps
+    COMMAND ${Python3_EXECUTABLE}
+      ${GUFO_EXTENSION_BUILD_ROOT}/tests/oracle/glimmer_compare_dumps_test.py)
+  set_tests_properties(muse_glimmer.compare_dumps PROPERTIES
+    LABELS "muse-glimmer;cpu" SKIP_RETURN_CODE 77)
+endif()
