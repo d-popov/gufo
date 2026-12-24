@@ -1,8 +1,7 @@
 # Qwen-Image-2.1
 
-Qwen-Image-2.1 generates images from text and edits images you upload. Gufo
-runs the BF16 checkpoint and its eight-step Turbo variant behind the OpenAI
-Images API.
+Qwen-Image-2.1 generates images from text and edits images you upload. Gufo runs
+the BF16 checkpoint and its eight-step Turbo variant behind the OpenAI Images API.
 
 > **Warning:** The weights use the non-commercial Qwen Research License, not
 > Gufo's MIT license. See the
@@ -10,16 +9,13 @@ Images API.
 
 ## Files
 
-The checkpoint is about 33.1 GB:
-
-```sh
-gufo model install qwen-image-2.1
-MODEL=qwen-image-2.1
-```
+The checkpoint is about 33.1 GB; the first `gufo serve`
+[downloads](README.md#model-files) it.
 
 ## Run
 
 ```sh
+MODEL=qwen-image-2.1
 gufo serve image --model "$MODEL" \
   --served-model-name Qwen-Image-2.1 --port 8080
 curl --fail-with-body http://127.0.0.1:8080/v1/images/generations \
@@ -29,8 +25,7 @@ curl --fail-with-body http://127.0.0.1:8080/v1/images/generations \
 jq -r '.data[0].b64_json' response.json | base64 --decode > output.png
 ```
 
-To edit, upload one or more references; the prompt refers to them in upload
-order:
+To edit, upload one or more references; the prompt refers to them in order:
 
 ```sh
 curl --fail-with-body http://127.0.0.1:8080/v1/images/edits \
@@ -70,7 +65,6 @@ Turbo is a separately trained checkpoint (about 32.5 GB, same license) that
 always uses eight steps. It runs on the same server, API and editing paths:
 
 ```sh
-gufo model install qwen-image-2.1-turbo
 MODEL=qwen-image-2.1-turbo
 gufo serve image --model "$MODEL" \
   --served-model-name Qwen-Image-2.1-Turbo --port 8080
@@ -89,7 +83,7 @@ models:
 ```
 
 For large uploads, raise `--max-request-bytes` and the proxy's body limit. See
-[llama-swap](../server.md#llama-swap) for the general setup.
+[llama-swap](../server/README.md#llama-swap) for the general setup.
 
 ## LoRA adapters
 
@@ -97,14 +91,13 @@ Register LoRA safetensors published for `Qwen/Qwen-Image-2.1` at startup and
 select them per request by name:
 
 ```sh
-gufo serve image --model "$MODEL"   --lora voxel=/models/loras/Qwen-Image-2.1-Voxel-Style-3000.safetensors   --lora-default voxel:0.8
+gufo serve image --model "$MODEL" \
+  --lora voxel=/models/loras/Qwen-Image-2.1-Voxel-Style-3000.safetensors \
+  --lora-default voxel:0.8
 ```
 
-Generation JSON and edit forms accept `"loras": [{"name": "voxel", "scale":
-0.8}]`; omitting it applies the `--lora-default` set and `[]` applies none.
-The [A1111 API](../internal/server.md#a1111-image-api) that Open WebUI and
-SillyTavern speak lists them at `GET /sdapi/v1/loras`. Layouts, limits and the
-merge: [LoRA adapters](../internal/models/qwen-image-2.1/LORA.md).
+[LoRA and steering](../lora.md#image-adapters) explains the request field,
+the limits and the file layouts Gufo reads.
 
 ## Performance
 
@@ -116,5 +109,8 @@ As of November 1, 2026, on Strix Halo, one 1024 × 1024 image takes:
 | Qwen-Image-2.1, editing one reference | 40 | 130.2 s |
 | Qwen-Image-2.1-Turbo | 8 | 18.6 s |
 
-See the [full benchmarks](../internal/models/qwen-image-2.1/BENCHMARKS.md) and
-the [quality report](../internal/models/qwen-image-2.1/QUALITY.md).
+See the [full benchmarks](https://gufo.blog/benchmarks/qwen-image-2-1). From
+the same prompt and starting noise, both checkpoints match the official
+Diffusers pipeline at 40.6 to 58.0 dB PSNR for generation, editing and
+inpainting. Typography, composition and aesthetics haven't been measured
+broadly ([quality report](../internal/models/qwen-image-2.1/QUALITY.md)).

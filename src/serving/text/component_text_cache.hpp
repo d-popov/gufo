@@ -1,6 +1,7 @@
 #ifndef GUFO_SERVER_COMPONENT_TEXT_CACHE_HPP_
 #define GUFO_SERVER_COMPONENT_TEXT_CACHE_HPP_
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 #include "gufo/ext/text.hpp"
 #include "src/ext/host_budget.hpp"
@@ -113,12 +115,17 @@ public:
   using RestoreRunner =
       std::function<void(std::chrono::microseconds inline_estimate,
                          const std::function<void()>& copies)>;
-  ComponentTextCache(std::shared_ptr<TextModelRunner>, std::size_t,
+  ComponentTextCache(std::shared_ptr<TextModelRunner> runner, std::size_t count,
                      std::size_t ram_bytes,
-                     const std::optional<TextRunnerDiskCacheOptions>&,
+                     const std::optional<TextRunnerDiskCacheOptions>& disk,
                      bool automatic_ram = false, std::size_t ceiling_bytes = 0,
                      bool ram_enabled = true,
-                     TextRunnerExpertCacheClaim experts = {});
+                     TextRunnerExpertCacheClaim experts = {},
+                     std::function<std::size_t()> automatic_ram_limit = {})
+      : ComponentTextCache(runner, std::array{TextSessionClass{.count = count}},
+                           ram_bytes, disk, automatic_ram, ceiling_bytes,
+                           ram_enabled, std::move(experts),
+                           std::move(automatic_ram_limit)) {}
   // Named session classes, in slot order. Each class binds its slots to its
   // own adapter and keeps every live frontier, checkpoint and disk
   // publication under its own compatibility identity, so a class reuses
@@ -128,22 +135,27 @@ public:
                      const std::optional<TextRunnerDiskCacheOptions>&,
                      bool automatic_ram = false, std::size_t ceiling_bytes = 0,
                      bool ram_enabled = true,
-                     TextRunnerExpertCacheClaim experts = {});
+                     TextRunnerExpertCacheClaim experts = {},
+                     std::function<std::size_t()> automatic_ram_limit = {});
   ~ComponentTextCache();
   /// Replaces the clock client preferences are judged against.
   void SetTimeForTesting(
       std::function<std::chrono::steady_clock::time_point()> time);
   // Tests only. While one is alive, caches constructed on its thread wait at
   // most `other_cap` for another conversation's disk writes that read the
-  // slot an acquire takes, in place of 1.5 s: a test write may take longer
-  // than that on a loaded host.
+  // slot an acquire takes, in place of 1.5 s, and at most `own_cap`, when
+  // given, for writes of a prefix of the prompt, in place of 5 s: a test
+  // write may take longer than that on a loaded host or a slow disk.
   class WriteWaitTesting {
   public:
-    explicit WriteWaitTesting(std::chrono::milliseconds other_cap);
+    explicit WriteWaitTesting(
+        std::chrono::milliseconds other_cap,
+        std::optional<std::chrono::milliseconds> own_cap = std::nullopt);
     ~WriteWaitTesting();
     WriteWaitTesting(const WriteWaitTesting&) = delete;
     WriteWaitTesting& operator=(const WriteWaitTesting&) = delete;
     std::chrono::milliseconds other_cap;
+    std::optional<std::chrono::milliseconds> own_cap;
 
   private:
     const WriteWaitTesting* previous_;
@@ -286,6 +298,11 @@ public:
       std::span<const ContinuationToken> prompt,
       const TextPromptContext* context, std::uint64_t checkpoint_id = 0,
       std::size_t session_class = 0) const;
+  // The disk writer's counters; none without a disk cache. `pending` counts
+  // each queued or active write until its completion has run and its job,
+  // with what it charged, is released.
+  [[nodiscard]] std::optional<cache::PersistenceQueueStats> PersistenceStats()
+      const;
   // When the checkpoint Acquire would select for `prompt` is only on disk,
   // starts reading its files into the page cache on a worker and returns a
   // flag set when that finishes. Null when there is nothing to read, when

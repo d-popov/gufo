@@ -422,6 +422,7 @@ public:
                 .batched_multi_token_decode_max_width = width_,
                 .prefix_reuse = true,
             },
+        .sampling_defaults = model_->sampling_defaults(),
         .scheduling =
             {
                 .pass_tokens =
@@ -598,7 +599,7 @@ public:
     if (model_->draft_depth() > 0)
       context->tokens = tokens;
     context->opens_reasoning = OpensReasoningLocked(tokens);
-    RememberReasoningLocked(key, context->opens_reasoning);
+    RememberReasoning(key, context->opens_reasoning);
     // Automatic tool use stays on the device where a lazy grammar cannot
     // follow the model (NativeDialect::auto_on_device).
     const bool lazy_ambiguous =
@@ -657,9 +658,11 @@ public:
     // prompt cache keeps a checkpoint where a render of only those (and a
     // placeholder user turn) departs from this prompt.
     std::size_t shared = 0;
-    // Other sessions decode between the renders: each of a long conversation
-    // holds the model mutex for tens of milliseconds.
-    lock.unlock();
+    // Other sessions decode between the renders of a long conversation: each
+    // holds the model mutex for tens of milliseconds. A short one renders in
+    // a few, less than it would wait for another epoch before each render.
+    if (body.size() > kHeldRenderBytes)
+      lock.unlock();
     if (next_turn && !request.messages.empty()) {
       ext::ChatRequest next = request;
       next.messages.emplace_back(ext::ChatRole::kAssistant, "\x01");
@@ -689,17 +692,18 @@ public:
 
   // How many leading tokens of `tokens` (`count` of them) a render of
   // `request` shares; zero when the package refuses it. `with_effort` is
-  // whether the prompt rendered with the request's reasoning effort. Holds
-  // `lock` (the model mutex, released on entry) for the render only.
+  // whether the prompt rendered with the request's reasoning effort. Takes
+  // `lock` (the model mutex) for the render only, unless the caller holds it.
   [[nodiscard]] std::size_t CommonPrefix(
       const ext::ChatRequest& request, bool with_effort,
       const std::vector<std::int32_t>& tokens, std::size_t count,
-      std::unique_lock<std::recursive_mutex>& lock) const {
+      std::unique_lock<FairRecursiveMutex>& lock) const {
     const std::string body =
         ChatBody(model_->info().model_id, request, with_effort);
     std::vector<std::int32_t> other(model_->info().context_capacity);
     std::size_t other_count = 0;
-    if (!lock.owns_lock())
+    const bool held = lock.owns_lock();
+    if (!held)
       lock.lock();
     std::size_t common = 0;
     if (loom_text_embed_chat_prepare(model_->embed(), body.data(), body.size(),
@@ -709,7 +713,8 @@ public:
       while (common < limit && tokens[common] == other[common])
         ++common;
     }
-    lock.unlock();
+    if (!held)
+      lock.unlock();
     return common;
   }
 
@@ -807,7 +812,8 @@ public:
     return hasher.Finish();
   }
 
-  void RememberReasoningLocked(const BodyDigest& key, bool opens) const {
+  void RememberReasoning(const BodyDigest& key, bool opens) const {
+    std::lock_guard lock(recent_reasoning_mutex_);
     std::erase_if(recent_reasoning_,
                   [&](const auto& entry) { return entry.first == key; });
     if (recent_reasoning_.size() >= kRecentPrompts)
@@ -816,7 +822,7 @@ public:
   }
 
   std::optional<bool> RecalledReasoning(const BodyDigest& key) const {
-    std::lock_guard lock(model_->mutex());
+    std::lock_guard lock(recent_reasoning_mutex_);
     for (const auto& [digest, opens] : recent_reasoning_) {
       if (digest == key)
         return opens;
@@ -1530,9 +1536,9 @@ private:
   }
 
   // Controls the device sampler does not implement: they need the logit row.
-  [[nodiscard]] static bool StaticNeed(const sampling::SamplingConfig& config) {
+  [[nodiscard]] bool StaticNeed(const sampling::SamplingConfig& config) const {
     return config.logprobs.has_value() || config.penalties_enabled() ||
-           config.min_p > 0.0F;
+           (config.min_p > 0.0F && !model_->device_min_p());
   }
 
   // Whether this request samples on the host when it needs to: logits are on
@@ -1607,7 +1613,8 @@ private:
                   const sampling::SamplingConfig& config) const {
     auto* embed = model_->embed();
     std::string body = SamplingBody(model_->info().model_id, config,
-                                    loom.flag && model_->logits().enabled);
+                                    loom.flag && model_->logits().enabled,
+                                    model_->device_min_p());
     if (body != loom.bound) {
       std::size_t count = 0;
       loom_text_embed_request_t* request = nullptr;
@@ -1631,7 +1638,9 @@ private:
       Unconstrain(loom, sampler);
     if (!model_->logits().enabled && StaticNeed(sampler.config()))
       WarnOnce(unenforced_controls_, "this package returns no logits",
-               "logprobs, min_p and repetition penalties are ignored");
+               model_->device_min_p()
+                   ? "logprobs and repetition penalties are ignored"
+                   : "logprobs, min_p and repetition penalties are ignored");
     EnsureExtentLocked(loom, 2);
     const bool hosted = HostedLocked(loom, sampler.config());
     const bool consuming = loom.slot->deferred >= 0;
@@ -1927,16 +1936,56 @@ private:
       return;
     }
     std::string tail = OutputLocked(loom, {}, true);
-    std::string json(kTextBuffer, '\0');
-    std::size_t size = 0;
-    if (loom_text_embed_output_tools(loom.context->request, eos ? 0 : 1,
-                                     json.data(), json.size(), &size) == 0) {
-      json.resize(size);
+    auto* request = loom.context->request;
+    std::string json;
+    const bool parsed =
+        Sized(json, [&](char* out, std::size_t capacity, std::size_t* size) {
+          return loom_text_embed_output_tools(request, eos ? 0 : 1, out,
+                                              capacity, size);
+        });
+    if (parsed && !json.empty()) {
       tail += scanned_syntax_ ? WriteCalls(*scanned_syntax_, json)
                               : ToolMarkup(json, qwen_calls_);
+    } else if (!parsed || eos) {
+      // The package's reader withheld call syntax its parser rejected or
+      // found no call in (a marker spelled in prose, a malformed call): the
+      // text stays content, as Gufo's own parsers keep an unparsable block.
+      // A call cut by the token limit is dropped, as the package drops it.
+      const std::string why =
+          parsed ? "no tool call" : loom_text_embed_error(model_->embed());
+      std::string withheld;
+      if (Sized(withheld,
+                [&](char* out, std::size_t capacity, std::size_t* size) {
+                  return loom_text_embed_output_withheld(request, out, capacity,
+                                                         size);
+                }) &&
+          !withheld.empty()) {
+        ext::Host{}.Log(ext::LogLevel::kWarn, "loom",
+                        "withheld tool syntax did not parse (" + why +
+                            "); returned as content");
+        tail += withheld;
+      }
     }
     loom.flushed = true;
     step.selections.back().piece += tail;
+  }
+
+  // Reads a size-query call's text into `text`: `call(out, capacity, size)`
+  // reports the full size and copies only when it fits. False when the call
+  // failed.
+  template<class Call>
+  static bool Sized(std::string& text, Call&& call) {
+    std::size_t size = 0;
+    text.assign(kTextBuffer, '\0');
+    if (call(text.data(), text.size(), &size) != 0)
+      return false;
+    if (size > text.size()) {
+      text.assign(size, '\0');
+      if (call(text.data(), text.size(), &size) != 0 || size > text.size())
+        return false;
+    }
+    text.resize(size);
+    return true;
   }
 
   // Grows the row's reservation before a step that consumes `step` tokens.
@@ -2175,9 +2224,13 @@ private:
   // Whether the log already said what this load does not enforce (WarnOnce).
   mutable std::atomic<bool> unenforced_grammar_{false};
   mutable std::atomic<bool> unenforced_controls_{false};
-  // Guarded by the model mutex: whether recently prepared prompts end inside
-  // reasoning, by the SHA-256 of their chat body (InitialOutputState).
+  // The longest chat body whose renders share one hold of the model mutex.
+  static constexpr std::size_t kHeldRenderBytes = std::size_t{64} << 10;
+  // Whether recently prepared prompts end inside reasoning, by the SHA-256 of
+  // their chat body (InitialOutputState). Under a mutex of its own, taken
+  // last, so that asking does not wait for an epoch.
   static constexpr std::size_t kRecentPrompts = 32;
+  mutable std::mutex recent_reasoning_mutex_;
   mutable std::vector<std::pair<BodyDigest, bool>> recent_reasoning_;
 
   // Device bytes of the KV pool's pages.

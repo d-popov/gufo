@@ -37,6 +37,20 @@ void PrintModelLoadTime(std::chrono::steady_clock::time_point start,
   output << '\n';
 }
 
+// Refuses simultaneous requests unless the benchmark that runs measures them:
+// only a driver whose provider declares `bench_concurrency` does.
+bool RefuseConcurrency(const BenchOptions& opt, std::string_view provider_id,
+                       bool measures_concurrency) {
+  if (measures_concurrency ||
+      std::ranges::all_of(opt.concurrency,
+                          [](std::size_t value) { return value == 1; }))
+    return false;
+  std::cerr << "Error: " << provider_id
+            << " bench supports --concurrency 1 only; use the serving "
+               "benchmark for concurrent requests\n";
+  return true;
+}
+
 }  // namespace
 
 std::optional<BenchOptions> CheckBenchCommandLine(BenchCommandLine line,
@@ -74,7 +88,7 @@ std::optional<BenchOptions> CheckBenchCommandLine(BenchCommandLine line,
 
   if (!line.speculative_given) {
     opt.speculative_backend = server::ImpliedSpeculativeBackend(
-        opt.dflash_model_path, opt.dspark_model_path);
+        opt.mtp_model_path, opt.dflash_model_path, opt.dspark_model_path);
   }
   try {
     (void)server::SpeculativeConfigFor(
@@ -130,6 +144,8 @@ int RunBench(const ext::Registry& registry, BenchCommandLine line,
 
   const auto model_load_start = std::chrono::steady_clock::now();
   const auto run_shared = [&](const ext::TextProvider& provider) {
+    if (RefuseConcurrency(opt, provider.id, false))
+      return 2;
     try {
       opt.provider_options = provider_options.Select(provider.id);
     } catch (const std::invalid_argument& exception) {
@@ -185,8 +201,15 @@ int RunBench(const ext::Registry& registry, BenchCommandLine line,
     PrintModelLoadTime(model_load_start, false);
     return 1;
   }
+  if (RefuseConcurrency(opt, provider->id, provider->bench_concurrency)) {
+    PrintModelLoadTime(model_load_start, false);
+    return 2;
+  }
   try {
     opt.provider_options = provider_options.Select(provider->id);
+    // Model-specific drivers use an empty backend for autoregression.
+    if (opt.speculative_backend == "off")
+      opt.speculative_backend.clear();
     // The driver reads the draft model from the command line; a checkpoint
     // with its own MTP block drafts from itself, as under `gufo serve`.
     opt.mtp_model_path = server::DefaultMtpModelPath(

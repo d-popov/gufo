@@ -27,6 +27,7 @@
 #include "src/formats/gguf/cpp/gguf_template_scan.hpp"
 #include "src/platform/os/fs.hpp"
 #include "src/platform/os/mapped_file.hpp"
+#include "src/runtime/cache/checkpoint_events.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/logging/trace.hpp"
 #include "src/runtime/mem/ledger.hpp"
@@ -141,6 +142,15 @@ void StopTpWorker(int signal) noexcept {
   std::_Exit(status);
 }
 
+/// `--tp-transport` as given; unset without it, for rank 0 to choose while
+/// the ranks pair (DecideTpTransport): rdma when they select an RDMA device
+/// pair, named or by cable, so control frames avoid the TCP link's stalls.
+std::optional<TpTransport> TpTransportRequested(const TextServeConfig& config) {
+  if (config.tp_transport.empty())
+    return std::nullopt;
+  return config.tp_transport == "rdma" ? TpTransport::kRdma : TpTransport::kTcp;
+}
+
 /// Pairs this rank with its peer; null after reporting why.
 std::shared_ptr<TpServePair> PairTp(const TextServeConfig& config) {
   TpServeOptions options{
@@ -148,8 +158,7 @@ std::shared_ptr<TpServePair> PairTp(const TextServeConfig& config) {
       .rank = config.tp_rank,
       .bind = config.tp_bind,
       .peer = config.tp_peer,
-      .transport = config.tp_transport == "rdma" ? TpTransport::kRdma
-                                                 : TpTransport::kTcp,
+      .transport = TpTransportRequested(config),
       .rdma_device = config.tp_rdma_device,
       .rdma_port = static_cast<std::uint8_t>(config.tp_rdma_port),
       .gid_index = config.tp_gid_index,
@@ -304,7 +313,7 @@ std::string CheckTpOptions(const TextServeConfig& config,
     const bool given =
         config.tp_options_given || config.tp_rank != 0 ||
         !config.tp_bind.empty() || !config.tp_peer.empty() ||
-        !config.tp_token_file.empty() || config.tp_transport != "tcp" ||
+        !config.tp_token_file.empty() || !config.tp_transport.empty() ||
         !config.tp_rdma_device.empty() || config.tp_rdma_port != 1 ||
         config.tp_gid_index.has_value();
     return given ? "--tp-* options need --tp-world-size 2" : "";
@@ -343,10 +352,9 @@ std::string CheckTpOptions(const TextServeConfig& config,
 #endif
   if (config.tp_token_file.empty())
     return "TP=2 requires --tp-token-file";
-  if (config.tp_transport != "tcp" && config.tp_transport != "rdma")
+  if (!config.tp_transport.empty() && config.tp_transport != "tcp" &&
+      config.tp_transport != "rdma")
     return "--tp-transport must be tcp or rdma";
-  if (config.tp_rdma_device.empty())
-    return "TP=2 requires --tp-rdma-device";
   if (config.tp_rdma_port == 0 || config.tp_rdma_port > 255)
     return "--tp-rdma-port must be between 1 and 255";
   if (config.tp_gid_index.has_value() && *config.tp_gid_index > 255)
@@ -396,11 +404,12 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
     return ServeResult{.exit_code = 2};
   }
 
+  const bool check_only = context.check_only();
   // Before any runner samples the host for its cache budget.
   mem::SetHostReserveBytes(config.cache_ram_reserve_bytes);
   // Every text runner declares a scheduling profile and the host splits
   // prompt passes beside decoders by layers.
-  if (config.prefill_chunk_given) {
+  if (config.prefill_chunk_given && !check_only) {
     Logger::Warn("scheduling",
                  "event=deprecated_option option=--prefill-chunk "
                  "action=ignored reason=layered_prefill");
@@ -410,7 +419,7 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
        {std::pair{"--draft-tokens", config.draft_tokens_given},
         std::pair{"--min-draft-tokens", config.min_draft_tokens_given},
         std::pair{"--draft-policy", config.draft_policy_given}}) {
-    if (given) {
+    if (given && !check_only) {
       Logger::Warn("speculative",
                    std::string("event=deprecated_option option=") + option +
                        " action=ignored reason=model_owned");
@@ -424,6 +433,10 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
                  "--log-level=debug\n";
     return ServeResult{.exit_code = 2};
   }
+  // Before the model loads, so its cache reports every checkpoint.
+  if (config.cache_events && !check_only)
+    cache::CheckpointEventLog::SetActive(
+        std::make_shared<cache::CheckpointEventLog>());
   // Opened before the model loads, so an unwritable path fails at once
   // instead of after the weights are resident.
   if (!config.trace_path.empty()) {
@@ -432,8 +445,9 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
                 << "': " << *error << "\n";
       return ServeResult{.exit_code = 2};
     }
-    Logger::Warn("trace", "event=trace_enabled path=" + config.trace_path +
-                              " content=prompts,generated_text,replies");
+    if (!check_only)
+      Logger::Warn("trace", "event=trace_enabled path=" + config.trace_path +
+                                " content=prompts,generated_text,replies");
   }
   sampling::SamplingConfig validated_sampling;
   const bool sampling_valid = !ParseSamplingConfig(
@@ -474,7 +488,8 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
   TextSpeculativeConfig speculative_config;
   std::string speculative_backend = config.speculative_backend;
   if (speculative_backend.empty()) {
-    speculative_backend = ImpliedSpeculativeBackend(config.dflash_model_path,
+    speculative_backend = ImpliedSpeculativeBackend(config.mtp_model_path,
+                                                    config.dflash_model_path,
                                                     config.dspark_model_path);
   }
   if (speculative_backend.empty() || speculative_backend == "off") {
@@ -518,6 +533,8 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
     std::cerr << "Error: " << tp_error << "\n";
     return ServeResult{.exit_code = 2};
   }
+  if (check_only)
+    return ServeResult{.exit_code = 0};
   const bool tp = config.tp_world_size == 2;
   const bool tp_worker = tp && config.tp_rank == 1;
   // The disk snapshot tier is walked during load, which can take minutes,

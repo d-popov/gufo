@@ -3822,9 +3822,12 @@ def parse_args(argv=None):
                         help="listen address, for the monitor and the portal")
     parser.add_argument("--port", type=int, default=8099)
     parser.add_argument("--gateway-port", type=int,
-                        help="also serve one OpenAI-compatible endpoint on this port (on --bind) that "
+                        help="also serve one OpenAI-compatible endpoint on this port (on --gateway-bind) that "
                              "lists the models of every text-model profile and routes each request by "
                              "its model; off by default")
+    parser.add_argument("--gateway-bind", metavar="ADDRESS",
+                        help="listen address of the gateway (default: --bind); 0.0.0.0 reaches the LAN "
+                             "while the page and the portal stay on --bind")
     parser.add_argument("--poll", type=float, default=1.0, help="poll interval in seconds")
     parser.add_argument("--history", type=float, default=900.0, help="sparkline window, s")
     parser.add_argument("--log-source", default="none",
@@ -3972,6 +3975,7 @@ def main(argv=None) -> int:
     server = Server((args.bind, args.port), monitor, admin, args.secure_cookie, keys, service,
                     chat_key, args.chat_model, chat_store, library, voice, shares, manager)
     server.public_url = settings.get("GUFO_PUBLIC_URL")
+    gateway_bind = args.gateway_bind or args.bind
     gateway_server = None
     if args.gateway_port:
         module = gateway_module()
@@ -3981,7 +3985,7 @@ def main(argv=None) -> int:
             return [args.gufo, *(f"http://127.0.0.1:{port}" for port in ports)]
 
         try:
-            gateway_server = module.GatewayServer((args.bind, args.gateway_port),
+            gateway_server = module.GatewayServer((gateway_bind, args.gateway_port),
                                                   module.Gateway(upstreams))
         except OSError as error:
             print(f"gufo-monitor: --gateway-port: {error}", file=sys.stderr)
@@ -4012,7 +4016,7 @@ def main(argv=None) -> int:
     if gateway_server is not None:
         threads.append(threading.Thread(target=gateway_server.serve_forever, kwargs={"poll_interval": 0.5},
                                         daemon=True, name="gateway"))
-        print(f"gufo-monitor: one endpoint for every model at http://{args.bind}:{args.gateway_port}/v1",
+        print(f"gufo-monitor: one endpoint for every model at http://{gateway_bind}:{args.gateway_port}/v1",
               file=sys.stderr)
     for thread in threads:
         thread.start()

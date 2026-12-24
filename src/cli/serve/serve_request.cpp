@@ -121,6 +121,7 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
     text.cache_disk_max_age =
         std::chrono::seconds{static_cast<std::chrono::seconds::rep>(
             options.cache_disk_max_age_seconds.value)};
+  text.cache_events = options.cache_events;
   text.log_progress = options.log_progress;
   text.trace_path = Native(options.trace_path);
   text.session_class_specs =
@@ -262,6 +263,10 @@ server::ServeConfig ServeConfigOf(const GufoCliServeRequest& request) {
       .tokens =
           Strings(request.provider_options, request.provider_option_count)};
   config.modality = ModalityOf(request);
+  if (request.check_only)
+    config.check_only = {
+        .provider = std::string(View(request.model_provider)),
+        .extension = std::string(View(request.model_extension))};
   return config;
 }
 

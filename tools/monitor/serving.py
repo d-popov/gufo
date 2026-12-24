@@ -310,6 +310,21 @@ def container_name(profile):
     return f"gufo-{profile['id']}"
 
 
+def exists_command(profile, runtime):
+    """`podman container exists`: exit 0 while the profile's container exists, 1 once it is gone."""
+    return [*_podman(runtime), "container", "exists", container_name(profile)]
+
+
+def remove_command(profile, runtime):
+    """Kill and remove the profile's container at once; succeeds when there is none."""
+    return [*_podman(runtime), "rm", "-f", "--ignore", "--time", "0", container_name(profile)]
+
+
+def containers_command(runtime):
+    """The names of every profile container, running or not, one per line."""
+    return [*_podman(runtime), "ps", "--all", "--format", "{{.Names}}", "--filter", "name=^gufo-"]
+
+
 def ports(profile):
     if profile["kind"] == "speech":
         return [service["port"] for service in profile["services"]]
@@ -453,6 +468,9 @@ def unit_text(profile, runtime):
               f"ExecStartPre=-{_exec([*podman, 'rm', '-f', '--time', '0', name])}",
               f"ExecStart={_exec(run_command(profile, runtime))}",
               f"ExecStop={_exec([*podman, 'stop', '--ignore', '--time', '20', name])}",
+              # The container runs in its own libpod scope, outside this unit's cgroup: when the stop
+              # times out, systemd kills only podman and conmon. Remove the container in every case.
+              f"ExecStopPost=-{_exec(remove_command(profile, runtime))}",
               "TimeoutStopSec=30s",
               "SuccessExitStatus=143",  # podman run returns the container's SIGTERM status after a stop
               # A GPU hang or crash brings the server back; a stop from the page (exit 143) does not.

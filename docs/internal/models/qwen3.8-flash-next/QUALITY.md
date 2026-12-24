@@ -53,7 +53,7 @@ The split kernels ran on gfx1151 before the revised F16 storage cutoff. With UD-
 
 ## GGUF text LoRA with F16 factors, December 12, 2026
 
-The [factor storage rule](../../../cli.md#text-models) stores all 192 HUIHUI-V2 tensors as F16. Two values in two tensors round to zero. Resident factors take 1,142,784 bytes, down from 2,285,568 bytes with FP32 storage. `qwen38_flash_next_text_lora_test` passes. Against the original GGUF values, the site oracle includes a rounding allowance for F32 tensors stored as F16 and reaches 0.103 and 0.103 of tolerance for HUIHUI-V2 with F32 and F16 inputs. With the adapter registered at scale zero, four greedy prompts of 96 tokens with `logprobs: 20` gave identical text, token strings and returned logprob fields to the parent build (up to 20 alternatives per position; some positions returned 17 to 19).
+The [factor storage rule](../../../cli/text.md) stores all 192 HUIHUI-V2 tensors as F16. Two values in two tensors round to zero. Resident factors take 1,142,784 bytes, down from 2,285,568 bytes with FP32 storage. `qwen38_flash_next_text_lora_test` passes. Against the original GGUF values, the site oracle includes a rounding allowance for F32 tensors stored as F16 and reaches 0.103 and 0.103 of tolerance for HUIHUI-V2 with F32 and F16 inputs. With the adapter registered at scale zero, four greedy prompts of 96 tokens with `logprobs: 20` gave identical text, token strings and returned logprob fields to the parent build (up to 20 alternatives per position; some positions returned 17 to 19).
 
 Matched tokens, UD-Q4_K_XL with HUIHUI-V2 at scale 1 against the FP32-factor parent. One fixed history: `docs/models/qwen3.8-flash-next.md` at `d3765fac` (SHA-256 `86a3becd…5cae6`), the first 512 tokens of its tokenization, of which the first 256 are prefilled with `Session::Sync` and the next 255 fed one at a time with `Session::Evaluate` (the 512th is only predicted); the full-vocabulary logits after each prefix of 256 to 511 tokens (256 rows) are compared in float64 between an AR session of each build. The probe that does this is a few lines on `Model::RegisterLora`, `Session::InstallLora`, `Sync`, `Evaluate` and `Logits` and is not in the tree; `gpu_probe` cannot load an adapter. Each build reproduced its own logits bit for bit. The control is the FP32-factor build at scale 1.000001. One history on one adapter; it bounds nothing beyond it.
 
@@ -1429,7 +1429,7 @@ context exceeds 262,144 tokens.
 
 ## Reproduce
 
-Tests live in [`tests/models/qwen38_flash_next`](../../../../tests/models/qwen38_flash_next).
+Tests live in [`src/models/qwen38_flash_next/tests`](../../../../src/models/qwen38_flash_next/tests).
 Use `--batch-only`, `--sampling-only`, `--prefill-only` or `--cache-only` on the
 session test; the snapshot test covers persistent image/text state.
 
@@ -1441,7 +1441,7 @@ For independent MTP checks:
 ```sh
 nix develop -c cmake --build --preset gpu-test \
   --target qwen38_flash_next_model_tests qwen38_flash_next_gpu_probe
-nix develop -c build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_gpu_probe \
+nix develop -c build/gpu-test/src/models/qwen38_flash_next/tests/qwen38_flash_next_gpu_probe \
   --model "$MODEL" --mtp-model "$MTP" --batch 2048 --mtp-audit
 ```
 
@@ -1452,15 +1452,15 @@ weights. [Vision reproduction](../qwen3.8-27b/QUALITY.md#vision).
 
 ### F32 reference fixtures
 
-[`tests/fixtures/qwen38_flash_next/f32_reference`](../../../../tests/fixtures/qwen38_flash_next/f32_reference)
+[`src/models/qwen38_flash_next/tests/fixtures/f32_reference`](../../../../src/models/qwen38_flash_next/tests/fixtures/f32_reference)
 holds the CPU F32 reference's log-sum-exp and top-256 logits for 2,479 prefill
 positions over four prompts (documentation, C++ source, chat, tool calls),
 for the model shards and reference revision in its `manifest.json`. Score
 a build in about a minute, without the CPU reference:
 
 ```sh
-F=tests/fixtures/qwen38_flash_next/f32_reference
-PROBE=build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_gpu_probe
+F=src/models/qwen38_flash_next/tests/fixtures/f32_reference
+PROBE=build/gpu-test/src/models/qwen38_flash_next/tests/qwen38_flash_next_gpu_probe
 for p in docs:2048 code:512 chat:512 tools:512; do
   "$PROBE" --model "$MODEL" --prompt-file "$F/prompts/${p%%:*}.txt" \
     --batch "${p##*:}" --context 4096 --logit-rows 256 --dump "dumps/${p%%:*}.bin"

@@ -7,12 +7,11 @@ streaming its routed experts from the SSD, optionally sped up with Lucebox's
 DSpark drafter
 ([Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF](https://huggingface.co/Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF),
 MIT). `UD-Q2_K_XL` is more accurate than `UD-IQ2_XXS` and decodes slower;
-`UD-Q4_K_XL` is the most accurate and needs about 192 GiB of memory to run
-well.
+`UD-Q4_K_XL` is the most accurate and needs about 192 GiB of memory.
 
 - **Strix Halo (128 GiB):** run `UD-IQ2_XXS` (`deepseek41`), streamed, with
   DSpark ([command](#run)).
-- **Gorgon Halo (192 GiB) or [two Strix Halo machines](../two-machines.md):**
+- **Gorgon Halo (192 GiB) or [two Strix Halo machines](../two-machines/README.md):**
   run `UD-Q2_K_XL` (`deepseek41-q2`, [command](#run)).
 
 ## Files
@@ -26,33 +25,32 @@ well.
 | All | DSpark drafter | 4.9 GB | | |
 | All | Image projector | 1.0 GB | | |
 
-Sizes match
-[Unsloth's requirements](https://unsloth.ai/docs/models/deepseek-v4.1-flash#deepseek-v4.1-flash-1214-requirements-1).
-**Engram** is an n-gram memory the model reads from the SSD a few rows per
-token, so it takes no model memory; it is the last shard, or shard 8 in
-`UD-Q4_K_XL` ([ROCm notes](../internal/models/deepseek-v4.1-flash/ROCM.md#engram)).
+Sizes match [Unsloth's requirements](https://unsloth.ai/docs/models/deepseek-v4.1-flash#deepseek-v4.1-flash-1214-requirements-1).
+**Engram** is an n-gram memory the model reads from the SSD, 24 rows per token,
+so it takes no model memory. It is the last shard, or shard 8 in `UD-Q4_K_XL`;
+to use Unsloth's 189 GiB `MXFP8` table with `UD-IQ2_XXS`, link it there ([ROCm notes](../internal/models/deepseek-v4.1-flash/ROCM.md#engram)).
 
 ```sh
-gufo model install deepseek41-q2  # any model ID from the table
+gufo model install deepseek41-q2  # any model ID; adds DSpark and the image projector
 ```
-
-It installs the weights, DSpark drafter and image projector, and prints paths.
 
 The backbone is larger than a 128 GiB system's memory, so Gufo keeps its dense
 weights resident and reads routed experts from the SSD into a cache that fills
 the free memory. Put the files on a fast NVMe drive. `--expert-cache-bytes N`
 caps the cache to leave memory for other work.
 
-Downloads can leave a file scattered on the drive. Rewriting each file once
-with a sequential copy makes expert reads faster (as of December 2026, 3.40 to
-3.67 GiB/s on Strix Halo). Do it while nothing else writes to the drive:
+Downloads can leave a file scattered on the drive. Rewriting each file once speeds
+up expert reads (as of December 2026, 3.40 to 3.67 GiB/s on Strix Halo). Stop Gufo
+first, or it keeps the old files on disk, and let nothing else write to the drive.
+The Hugging Face cache keeps its own copy of any file the install reused from it.
 
 ```sh
-DIR=~/.local/share/gufo/models/deepseek41
-find "$DIR" -name '*.gguf' | while read -r f; do
-  t=$(readlink -f "$f")
-  dd if="$t" of="$t.tmp" bs=16M iflag=direct oflag=direct conv=fsync &&
-    mv "$t.tmp" "$t"
+DIR=${GUFO_MODELS_DIR:-~/.local/share/gufo/models}
+DD=$(command -v gnudd || echo dd)  # Ubuntu 26.04's own dd fails on direct I/O
+find "$DIR/deepseek41/" -name '*.gguf' | while read -r f; do
+  "$DD" if="$f" of="$f.tmp" bs=16M iflag=direct oflag=direct conv=fsync &&
+    find "$DIR/" -samefile "$f" ! -path "$f" -exec ln -f "$f.tmp" {} \; &&
+    mv "$f.tmp" "$f"
 done
 gufo model verify deepseek41
 ```
@@ -63,10 +61,8 @@ Pass the model ID, or the path of the first shard. Strix Halo streams `UD-IQ2_XX
 through a 92 GiB expert cache:
 
 ```sh
-DIR=~/.local/share/gufo/models/deepseek41
-DSPARK="$DIR/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
 gufo serve llm --model deepseek41 --stream-experts --sessions 1 \
-  --expert-cache-bytes 98784247808 --speculative dspark --dspark-model "$DSPARK"
+  --expert-cache-bytes 98784247808
 ```
 
 Gorgon Halo (192 GiB) streams `UD-Q2_K_XL`, or `UD-Q4_K_XL` (268.9 GiB of
@@ -74,31 +70,36 @@ routed experts, 17.9 MiB each):
 
 ```sh
 M=deepseek41-q2  # or deepseek41-q4
-gufo serve llm --model $M --stream-experts --sessions 1 --speculative dspark \
-  --dspark-model ~/.local/share/gufo/models/$M/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf
+gufo serve llm --model $M --stream-experts --sessions 1
 ```
 
-Add `--mmproj` with the installed `mmproj-BF16.gguf` for images, `--cache-disk ./cache`
-to keep prompt-cache checkpoints across restarts, and
-[`--lora`](../cli.md#text-models) for GGUF text adapters.
-
-With **DSpark** the drafter proposes tokens and the model keeps only the ones
-it agrees with; **AR**, the default, produces one token per step.
+`gufo serve` [downloads](README.md#model-files) a model that isn't installed; install
+these beforehand to rewrite the files before the first start. The model ID also loads
+the DSpark drafter and the image projector. Add
+`--cache-disk ./cache` to keep prompt-cache checkpoints across restarts, and
+[`--lora`](../lora.md) for GGUF text adapters. With **DSpark** the drafter proposes
+tokens and the model keeps only the ones it agrees with; **AR**
+(`--speculative off`) produces one token per step.
 
 ## Thinking
 
 Thinking is on with `high` effort, as in the
 [DeepSeek API](https://api-docs.deepseek.com/guides/thinking_mode). `--think off`
 turns it off and `--reasoning-effort low` shortens it; the
-[reasoning controls](../server.md#reasoning-controls) set both per request.
+[reasoning controls](../server/text.md#reasoning) set both per request.
 
 ## Limits
 
-- Linux is tested; Windows builds but hasn't been run with this model.
+- Linux is tested. On Windows, a Strix Halo with 96 GiB of BIOS Variable
+  Graphics Memory keeps the expert cache there (77 GiB), not in Windows' RAM.
 - A streaming server's first requests are slower while the expert cache warms up.
-- Prompts run the decoder layers only over their last 140 tokens, as DeepSeek's
-  own inference engine does; the
-  [quality report](../internal/models/deepseek-v4.1-flash/QUALITY.md) measures the difference.
+
+As of December 4, 2026, `UD-IQ2_XXS` matches an independent port of the official
+model within 0.01 nats per token, with the same top token at 93 to 95% of
+positions, and DSpark's greedy output equals AR's. Prompts run the decoder layers
+only over their last 140 tokens, as DeepSeek's own inference engine does; on three
+8K to 24K-token prompts this changes next-token loss by at most 0.0077 nats
+([quality report](../internal/models/deepseek-v4.1-flash/QUALITY.md)).
 
 ## Performance
 

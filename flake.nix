@@ -233,9 +233,13 @@
               "AGENTS.md"
               "docs/internal/releasing.md"
               "docs/models/README.md"
+              "README.md"
               "tools/prof/prof.py"
               "tools/bench/speculative-corpus.py"
             ];
+            # The README memory column the infrastructure generator checks
+            # comes from each model's benchmarks.json.
+            patterns = [ "docs(/internal(/models(/[^/]+(/benchmarks\\.json)?)?)?)?" ];
           };
 
           benchmarksSource = mkFilteredSource {
@@ -268,7 +272,7 @@
             ];
             files = [
               "src/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json"
-              "tests/fixtures/minimax_h3/quality-contract-v1.json"
+              "src/models/minimax_h3/tests/fixtures/quality-contract-v1.json"
               "tests/tools/h3_cache_control_test.py"
               "tests/tools/h3_denoiser_golden_test.py"
               "tests/tools/h3_latent_quality_test.py"
@@ -292,9 +296,9 @@
             ];
           };
 
-          cargoSetup = import ./.devops/nix/rust-cargo.nix {
+          cargoSetup = (import ./.devops/nix/rust-cargo.nix {
             inherit (pkgsSys) lib rustPlatform;
-          };
+          }).setup;
 
           # sccache's local storage supports one server. Build in a private
           # snapshot, then publish immutable entries atomically with rsync.
@@ -403,11 +407,11 @@
               pkgsSys.pkg-config
               pkgsSys.python3
               pkgsSys.findutils
-              pkgsSys.icu
+              gufoPackages.${system}.icu
               pkgsSys.libwebp
               pkgsSys.libopus
               rustToolchain
-              pkgsSys.ffmpeg-headless
+              gufoPackages.${system}.ffmpeg
               pkgsSys.openssl
             ];
             src = staticAnalysisSource;
@@ -537,12 +541,14 @@
               pkgsSys.pkg-config
               # Registry installs in the extension module CLI test.
               pkgsSys.git
-              (pkgsSys.python3.withPackages (ps: [ ps.jsonschema ps.numpy ]))
-              pkgsSys.icu
+              # httpx and openai: functional_harness_test imports the
+              # functional suites' client modules.
+              (pkgsSys.python3.withPackages (ps: [ ps.httpx ps.jsonschema ps.numpy ps.openai ]))
+              gufoPackages.${system}.icu
               pkgsSys.libwebp
               pkgsSys.libopus
               rustToolchain
-              pkgsSys.ffmpeg-headless
+              gufoPackages.${system}.ffmpeg
               pkgsSys.openssl
               # Headers for platform_rdma_abi_test, which checks the RDMA
               # leaf's transcribed libibverbs ABI; nothing links it.
@@ -919,6 +925,8 @@
           iron = gufoPackages.${system}.iron;
           # The Loom runtime the loom extension loads.
           loom-runtime = gufoPackages.${system}.loom-runtime;
+          # The FFmpeg the Gufo package runs (.devops/nix/ffmpeg.nix).
+          ffmpeg = gufoPackages.${system}.ffmpeg;
         }
       );
 
@@ -938,7 +946,7 @@
               pkgs.${system}.sqlite
               # The test presets diff Gufo's hashes against OpenSSL.
               pkgs.${system}.openssl
-              # Headers for platform_rdma_abi_test, so check-pr compares the
+              # Headers for platform_rdma_abi_test, so the CPU suite compares the
               # RDMA leaf's verbs ABI here too instead of skipping.
               pkgs.${system}.rdma-core
               # Debugging and repository work. The test presets build

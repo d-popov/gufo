@@ -111,7 +111,7 @@ hidden rows. Seeded sampled requests and batched cycles keep the ordinary
 width, so their proposals and random draws do not depend on scheduling.
 
 The official template defaults to thinking on, `xhigh` effort and preserving
-prior reasoning. Use the [reasoning controls](../../../server.md#reasoning-controls)
+prior reasoning. Use the [reasoning controls](../../../server/text.md#reasoning)
 for explicit effort/thinking overrides. Native context is 262144. A larger
 context needs YaRN and `--enable-yarn`: `gufo serve llm` refuses to
 start with `--context` above 262144 without it, and `gufo bench` refuses a
@@ -259,7 +259,7 @@ results are identical to each other but not bit-identical to one host.
 
 ## Tools and artifacts
 
-Model tests are in `tests/models/qwen38_flash_next`, focused microbenchmarks in
+Model tests are in `src/models/qwen38_flash_next/tests`, focused microbenchmarks in
 `tools/qwen-flash`. [Quality](QUALITY.md) summarizes qualification and focused checks.
 Build a microbenchmark with
 `nix develop -c tools/bench/build.sh tools/qwen-flash/projection_plans.hip`;

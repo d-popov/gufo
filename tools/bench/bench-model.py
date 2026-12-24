@@ -17,11 +17,14 @@ Single-user depths below --min-depth (default 4096) are skipped: depth 0 is the
 first request after a load and its timing is not reliable.
 
 Only models with docs/internal/models/<model>/artifacts/bench.json have a
-model-bench runner; other categories are refused.
+model-bench runner. Companion and studio models (ASR, TTS, image, embedding,
+reranking) also write their samples under OUT/bench/samples/; they need ffmpeg
+on PATH; the dev shell (`nix develop`) has it.
 
 Examples:
   tools/bench/bench-model.py qwen4-35b-a3b --variants q4
   tools/bench/bench-model.py qwen3.8-27b --min-avail 24 --tables single-ar-q4 -- --depths 4096,8192
+  nix develop -c tools/bench/bench-model.py qwen3-asr
 """
 import argparse, glob, hashlib, json, os, random, shlex, shutil, socket, statistics, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
@@ -44,6 +47,9 @@ WEIGHTS = {
     "inkling-2-mini": {"default": {
         "gguf": "inkling-2-mini/Inkling-2-Mini-UD-Q4_K_XL.gguf",
         "draft": "inkling-2-mini/*DFlash2*.gguf"}},
+    "nemochonk-nano": {"default": {
+        "gguf": "nemochonk-nano-95b-a7b-q4/UD-Q4_K_XL/*-00001-of-*.gguf",
+        "mtp": "nemochonk-nano-95b-a7b-q4/mtp-*.gguf"}},
     "qwen3.8-flash-next": {"default": {
         "gguf": "flash-next-q4/UD-Q4_K_XL/*-00001-of-*.gguf",
         "mtp": "flash-next-q4/MTP/mtp-*.gguf",
@@ -55,7 +61,19 @@ WEIGHTS = {
         "q4": {"gguf": "qwen27-q4/Qwen3.8-27B-UD-Q4_K_XL.gguf", "draft": "qwen27-q4/*DFlash2*.gguf"},
         "q8": {"gguf": "qwen27-q8/*Q8*.gguf", "draft": "qwen27-q8/*DFlash2*.gguf"}},
     # extension models (--model-dir): keyed by their bench.json `model.docs`
-    "lfm3": {"default": {"gguf": "lfm3-1.7b/LFM3-1.7B-Q8_0.gguf"}},
+    "lfm3": {"default": {"gguf": "lfm3-1.7b/LFM3-1.7B-Q8_0.gguf", "draft": "lfm3-1.7b/*DFlash2*.gguf"}},
+    "lfm3-vl": {"default": {"gguf": "lfm3-vl-2b/LFM3-VL-2B-Q8_0.gguf",
+                            "mmproj": "lfm3-vl-2b/mmproj-LFM3-VL-2B-BF16.gguf",
+                            "draft": "lfm3-vl-2b/*DFlash2*.gguf"}},
+    # companion and studio models: snapshot directories (`weights`); `asr` times live captions
+    "qwen3-asr": {"default": {"weights": "qwen3-asr"}},
+    "qwen3-tts": {
+        "base": {"weights": "qwen3-tts", "asr": "qwen3-asr"},
+        "customvoice": {"weights": "qwen3-tts-customvoice", "asr": "qwen3-asr"},
+        "voicedesign": {"weights": "qwen3-tts-voicedesign", "asr": "qwen3-asr"}},
+    "qwen-image-2.1": {"base": {"weights": "qwen-image-2.1"}, "turbo": {"weights": "qwen-image-2.1-turbo"}},
+    "embeddinggemma-2": {"default": {"weights": "embeddinggemma-2"}},
+    "qwen3-reranker-0.6b": {"default": {"weights": "qwen3-reranker-0.6b"}},
 }
 
 COLD_PROBE_BLOCK = 128 << 10
@@ -206,14 +224,23 @@ def resolve_weights(model, config, only):
         if not want:
             continue
         found = {flag: hits[0] for flag, pattern in want.items() if (hits := sorted(glob.glob(str(STORE / pattern))))}
-        if "gguf" not in found:
-            print(f"skip variant {v}: no weights for {STORE / want['gguf']}")
+        primary = "gguf" if "gguf" in want else "weights"
+        if primary not in found:
+            print(f"skip variant {v}: no weights for {STORE / want[primary]}")
             continue
         present.append(v)
         for flag, path in found.items():
+            # one captioning ASR serves every variant: pass it once, without a variant
+            if flag == "asr":
+                if f"--{flag}" not in flags:
+                    flags += [f"--{flag}", path]
+                continue
             flags += [f"--{flag}", path if single else f"{v}={path}"]
             # a split gguf loads every shard: evict them all for the loading table
-            files += sorted(glob.glob(path.replace("-00001-of-", "-*-of-"))) if "-00001-of-" in path else [path]
+            if os.path.isdir(path):  # a snapshot directory: evict every file under it
+                files += sorted(str(f) for f in Path(path).rglob("*") if f.is_file())
+            else:
+                files += sorted(glob.glob(path.replace("-00001-of-", "-*-of-"))) if "-00001-of-" in path else [path]
     return flags, present, files
 
 

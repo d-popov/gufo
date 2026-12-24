@@ -160,25 +160,26 @@ public:
   // Makes room for the wide rows in the expert cache and maps them when the
   // reads they save outweigh what they cost (Worthwhile). Otherwise the
   // prompt keeps the default batch; a prompt they do not pay for yet asks
-  // again at its next pass, with what that pass measured.
-  void Acquire(Session& session, std::size_t remaining) {
+  // again at its next pass, with what that pass measured. True when too few
+  // rows are measured to tell: the caller then runs one default pass only.
+  [[nodiscard]] bool Acquire(Session& session, std::size_t remaining) {
     const std::lock_guard lock(mutex_);
     auto* store = model_->ExpertStore();
     const std::uint64_t bytes = session.WideScratchBytes(remaining);
     if (owner_ || refused_ == &session || !bytes)
-      return;
+      return false;
     const auto start = std::chrono::steady_clock::now();
     const std::uint64_t need =
         bytes + (store ? store->FloorBytes() : 0) + kWidePrefillMarginBytes;
-    const std::uint64_t available = ext::HostAvailableBytes();
+    const std::uint64_t available = Available(store);
     if (store && !Worthwhile(store->GetStats(), remaining, bytes,
                              available < need ? need - available : 0))
-      return;
+      return store->GetStats().narrow_tokens < kMinMeasuredRows;
     const std::uint64_t released =
         store && available < need ? store->Release(need - available) : 0;
     const bool held = store && available < need;
     const auto mapping = std::chrono::steady_clock::now();
-    const std::uint64_t after = ext::HostAvailableBytes();
+    const std::uint64_t after = Available(store);
     const bool mapped = after >= need && session.MapWideScratch(remaining);
     const auto end = std::chrono::steady_clock::now();
     if (mapped) {
@@ -205,6 +206,7 @@ public:
             ms(start, mapping) + " map_ms=" + ms(mapping, end) +
             " available_before_bytes=" + std::to_string(available) +
             " available_after_release_bytes=" + std::to_string(after));
+    return false;
   }
 
   // Ends `session`'s prompt: releases the rows if it holds them.
@@ -236,8 +238,7 @@ public:
     const std::lock_guard lock(mutex_);
     auto* store = model_->ExpertStore();
     const std::uint64_t need = bytes + (store ? store->FloorBytes() : 0);
-    const std::uint64_t available =
-        store ? ext::HostAvailableBytes() : std::uint64_t{0};
+    const std::uint64_t available = store ? Available(store) : std::uint64_t{0};
     struct Restore {
       WidePrefill& wide;
       expert_stream::Store* store;
@@ -255,12 +256,22 @@ public:
               " available_before_bytes=" + std::to_string(available) +
               " released_bytes=" + std::to_string(released) +
               " available_after_release_bytes=" +
-              std::to_string(ext::HostAvailableBytes()));
+              std::to_string(Available(store)));
     }
     return allocate();
   }
 
 private:
+  // The memory the wide rows and image scratch compete with the expert cache
+  // for: the host's, or the GPU's dedicated memory where the cache lives
+  // there (expert_stream::Store::AvailableBytes); the host's without a cache.
+  static std::uint64_t Available(const expert_stream::Store* store) {
+    return store ? store->AvailableBytes() : ext::HostAvailableBytes();
+  }
+
+  // Below this the default passes have not measured enough to go by; the
+  // prompt's first pass adds its own rows.
+  static constexpr std::uint64_t kMinMeasuredRows = 256;
   // Whether wide passes for the `remaining` rows of a prompt save more than
   // their `bytes` of rows cost, with `evicted` bytes of the expert cache given
   // back for them. Wide passes save the reads a prompt's default passes
@@ -277,9 +288,6 @@ private:
   // Halo serving from GTT makes GPU pages at 0.6-0.8 GB/s.
   bool Worthwhile(const expert_stream::Stats& stats, std::uint64_t remaining,
                   std::uint64_t bytes, std::uint64_t evicted) const {
-    // Below this the default passes have not measured enough to go by; the
-    // prompt's first pass adds its own rows.
-    constexpr std::uint64_t kMinMeasuredRows = 256;
     constexpr std::uint64_t kMinReadBytesPerRow = std::uint64_t{12} << 20;
     // The measured wait bounds the saving from above: it comes mostly from
     // the first, cold passes, and a pass admits what it reuses, so later
@@ -287,33 +295,54 @@ private:
     constexpr double kCostMargin = 2.0;
     // A drive rate for evicted experts when the seed measured none.
     constexpr double kDefaultReadBytesPerNs = 2.0;
+    const double read_rate = stats.seed_read_ns
+                                 ? static_cast<double>(stats.seed_read_bytes) /
+                                       static_cast<double>(stats.seed_read_ns)
+                                 : kDefaultReadBytesPerNs;
     const double rows = static_cast<double>(stats.narrow_tokens);
-    const double read_per_row =
-        rows ? static_cast<double>(stats.narrow_bytes_read) / rows : 0.0;
     const std::uint64_t narrow =
         std::max<std::uint64_t>(model_->PrefillBatch(), 1);
     const double narrow_passes =
         static_cast<double>((remaining + narrow - 1) / narrow);
     const double wide_passes = static_cast<double>(
         (remaining + DS41_WIDE_PREFILL_BATCH - 1) / DS41_WIDE_PREFILL_BATCH);
-    const double saved_ns =
-        rows ? static_cast<double>(stats.narrow_read_wait_ns) / rows *
-                   static_cast<double>(remaining) *
-                   (1.0 - wide_passes / narrow_passes)
-             : 0.0;
+    const bool measured = stats.narrow_tokens >= kMinMeasuredRows;
+    double read_per_row =
+        rows ? static_cast<double>(stats.narrow_bytes_read) / rows : 0.0;
+    double saved_ns = rows ? static_cast<double>(stats.narrow_read_wait_ns) /
+                                 rows * static_cast<double>(remaining) *
+                                 (1.0 - wide_passes / narrow_passes)
+                           : 0.0;
+    // Before the first narrow pass runs, estimate reads per row from startup
+    // cache coverage when the cache holds at most half the experts, so a very
+    // tight model like UD-Q4_K_XL skips the redundant 2,048-token probe pass.
+    bool cold_low_coverage = false;
+    if (!measured && stats.total_expert_bytes > 0) {
+      constexpr double kColdMinMissShare = 0.5;
+      constexpr double kColdSkewFactor = 0.25;
+      const double miss_share =
+          stats.cache_bytes < stats.total_expert_bytes
+              ? 1.0 - static_cast<double>(stats.cache_bytes) /
+                          static_cast<double>(stats.total_expert_bytes)
+              : 0.0;
+      if (miss_share >= kColdMinMissShare) {
+        read_per_row = kColdSkewFactor * miss_share *
+                       static_cast<double>(stats.total_expert_bytes) /
+                       static_cast<double>(narrow);
+        saved_ns = (read_per_row / read_rate) * static_cast<double>(remaining) *
+                   (1.0 - wide_passes / narrow_passes);
+        cold_low_coverage = true;
+      }
+    }
     const double map_rate =
         map_ns_ ? static_cast<double>(map_bytes_) / static_cast<double>(map_ns_)
         : stats.map_ns ? static_cast<double>(stats.map_bytes) /
                              static_cast<double>(stats.map_ns)
                        : 0.0;
-    const double read_rate = stats.seed_read_ns
-                                 ? static_cast<double>(stats.seed_read_bytes) /
-                                       static_cast<double>(stats.seed_read_ns)
-                                 : kDefaultReadBytesPerNs;
     const double cost_ns =
         (map_rate > 0 ? static_cast<double>(bytes + evicted) / map_rate : 0.0) +
         static_cast<double>(evicted) / read_rate;
-    const bool worth = stats.narrow_tokens >= kMinMeasuredRows &&
+    const bool worth = (measured || cold_low_coverage) &&
                        read_per_row >= kMinReadBytesPerRow &&
                        saved_ns > kCostMargin * cost_ns;
     if (!worth)
@@ -463,8 +492,41 @@ private:
 };
 
 struct DeepSeekImageContext final : TextPromptContext {
+  // The prompt's images moved to another tokenization of its text, as the
+  // cache rewrites a re-tokenized reply to the tokens the model generated.
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> Realigned(
+      std::span<const TextRunnerToken> tokens, std::size_t common,
+      std::size_t seam, std::size_t aligned_seam) const override;
   std::shared_ptr<const vision::Prompt> prompt;
 };
+
+/// The context of an expanded image prompt, with its cache identities.
+std::shared_ptr<DeepSeekImageContext> MakeImageContext(
+    std::shared_ptr<const vision::Prompt> prompt) {
+  auto context = std::make_shared<DeepSeekImageContext>();
+  context->cache_identity = prompt->cache_identity;
+  // A prefix ending at or before an image holds only the earlier images.
+  for (const auto& image : prompt->images) {
+    const auto identity = prompt->IdentityForPrefix(image.offset);
+    context->cache_prefixes.push_back(
+        {image.offset, {identity.begin(), identity.end()}});
+  }
+  context->prompt = std::move(prompt);
+  return context;
+}
+
+std::shared_ptr<const TextPromptContext> DeepSeekImageContext::Realigned(
+    std::span<const TextRunnerToken> tokens, std::size_t common,
+    std::size_t seam, std::size_t aligned_seam) const {
+  if (!prompt)
+    return nullptr;
+  const std::vector<int> rendered(tokens.begin(), tokens.end());
+  auto moved = vision::Realign(*prompt, rendered, common, seam, aligned_seam);
+  if (!moved)
+    return nullptr;
+  return MakeImageContext(
+      std::make_shared<const vision::Prompt>(std::move(*moved)));
+}
 
 DeepSeekTextRunnerState& RequireDeepSeekState(TextRunnerState& state) {
   auto* deepseek = dynamic_cast<DeepSeekTextRunnerState*>(&state);
@@ -868,8 +930,9 @@ public:
     const std::size_t whole_end =
         std::max(prompt.size(), state.prefill_prompt_end());
     if (max_input_tokens > model_->PrefillBatch() &&
-        deepseek.session().WantsWidePrefill(whole_end - offset)) {
-      wide_->Acquire(deepseek.session(), whole_end - offset);
+        deepseek.session().WantsWidePrefill(whole_end - offset) &&
+        wide_->Acquire(deepseek.session(), whole_end - offset)) {
+      max_input_tokens = model_->PrefillBatch();
     }
     // A prompt that fails ends here, as one that reaches its end.
     struct EndOnThrow {
@@ -1292,6 +1355,27 @@ public:
   [[nodiscard]] std::string TpModelIdentity() const override {
     return tp_identity_;
   }
+  /// A TP2 peer rebuilds the request's images from their padded pixels and
+  /// encodes them with its own encoder (the pair compared the sidecars), so
+  /// both ranks hold the same embedding rows.
+  [[nodiscard]] std::vector<std::uint8_t> EncodePromptContext(
+      const TextPromptContext& context) const override {
+    const auto* image = dynamic_cast<const DeepSeekImageContext*>(&context);
+    if (image == nullptr || image->prompt == nullptr)
+      throw std::invalid_argument("invalid DeepSeek prompt context");
+    return vision::EncodePrompt(*image->prompt);
+  }
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> DecodePromptContext(
+      std::span<const std::uint8_t> bytes) const override {
+    if (vision_ == nullptr)
+      throw std::invalid_argument(
+          "image input requires DeepSeek V4.1's --mmproj vision sidecar");
+    auto prompt = vision::DecodePrompt(bytes, max_context_);
+    if (!prompt.images.empty())
+      prompt.encoder_identity = vision_->identity();
+    return MakeImageContext(
+        std::make_shared<const vision::Prompt>(std::move(prompt)));
+  }
   void SetTpModelIdentity(std::string identity) {
     tp_identity_ = std::move(identity);
   }
@@ -1451,15 +1535,7 @@ private:
     // The stable frontier as for text prompts, moved past the images
     // expanded before it.
     const std::size_t cache_prefix = prompt->Expanded(stable);
-    auto context = std::make_shared<DeepSeekImageContext>();
-    context->cache_identity = prompt->cache_identity;
-    // A prefix ending at or before an image holds only the earlier images.
-    for (const auto& image : prompt->images) {
-      const auto identity = prompt->IdentityForPrefix(image.offset);
-      context->cache_prefixes.push_back(
-          {image.offset, {identity.begin(), identity.end()}});
-    }
-    context->prompt = prompt;
+    auto context = MakeImageContext(prompt);
     return TextPreparedPrompt{DeepSeekRunnerTokens(prompt->tokens),
                               std::move(context), cache_prefix};
   }
@@ -1664,6 +1740,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                     " prefill_batch=" + std::to_string(model->PrefillBatch());
       if (use_dspark)
         tp_identity += " dspark_exchange=2";
+      // Each rank encodes a request's images itself.
+      if (vision)
+        tp_identity += " vision=" + vision->identity();
     }
     auto runner = std::make_shared<DeepSeekTextRunner>(
         std::move(model), max_context, use_dspark,
@@ -1697,8 +1776,6 @@ std::shared_ptr<ext::TextModelRunner> CreateDeepSeekTpTextRunner(
     return fail(
         "DeepSeek V4.1 runs TP with two ranks over an RDMA "
         "communicator");
-  if (!options.vision_model_path.empty())
-    return fail("DeepSeek V4.1 TP=2 does not take image input yet");
   auto communicator = gufo::distributed::CreatePairCommunicator(pair, error);
   if (communicator == nullptr)
     return nullptr;

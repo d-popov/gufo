@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <span>
@@ -31,19 +30,6 @@
 namespace gufo::cli {
 
 namespace {
-
-void OutputContent(std::string_view content, std::string_view output_file) {
-  std::cout << content;
-  if (!output_file.empty()) {
-    std::ofstream out{std::string(output_file)};
-    if (out.is_open()) {
-      out << content;
-    } else {
-      std::cerr << "Warning: could not write output to file: " << output_file
-                << "\n";
-    }
-  }
-}
 
 std::vector<std::string> SplitCommaSeparated(std::string_view csv) {
   std::vector<std::string> result;
@@ -229,9 +215,13 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     }
 
     if (gufo::hip::IsRdna35(inventory.gpu.architecture)) {
+      // gfx1151 and the PCI id are shared by Strix Halo and Gorgon Halo; the
+      // CPU model and the GPU name tell them apart.
+      const std::string product(gufo::hip::Rdna35MarketingName(
+          inventory.gpu.architecture, inventory.gpu.name,
+          inventory.cpu.model_name));
       check.status = diagnostics::DiagnosticStatus::kPass;
-      check.message = std::string(
-          gufo::hip::Rdna35MarketingName(inventory.gpu.architecture));
+      check.message = product;
       // Inference opens HIP device 0. When the RDNA 3.5 part is enumerable but
       // sits at another index — a discrete AMD GPU in the same machine is
       // first in ROCr order — the run would land on the wrong device.
@@ -239,23 +229,20 @@ diagnostics::DiagnosticReport CollectDiagnostics(
         // HIP enumerates devices but none is this card, so inference would
         // run on another GPU.
         check.status = diagnostics::DiagnosticStatus::kWarn;
-        check.message = std::string(gufo::hip::Rdna35MarketingName(
-                            inventory.gpu.architecture)) +
-                        " is " + inventory.gpu.availability;
+        check.message = product + " is " + inventory.gpu.availability;
       } else if (inventory.gpu.hip_device_index > 0) {
         check.status = diagnostics::DiagnosticStatus::kWarn;
         check.message =
-            std::string(
-                gufo::hip::Rdna35MarketingName(inventory.gpu.architecture)) +
-            " is HIP device " + std::to_string(inventory.gpu.hip_device_index) +
+            product + " is HIP device " +
+            std::to_string(inventory.gpu.hip_device_index) +
             "; inference uses device 0, run with ROCR_VISIBLE_DEVICES=" +
             std::to_string(inventory.gpu.hip_device_index);
       }
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
       check.message =
-          "Unsupported GPU architecture: expected gfx1151 (Strix Halo) or "
-          "gfx1150 (Strix Point), detected " +
+          "Unsupported GPU architecture: expected gfx1151 (Strix Halo or "
+          "Gorgon Halo) or gfx1150 (Strix Point or Gorgon Point), detected " +
           inventory.gpu.architecture;
       report.AddError("Unsupported GPU architecture: " +
                       inventory.gpu.architecture);
@@ -363,7 +350,7 @@ diagnostics::DiagnosticReport CollectDiagnostics(
   return report;
 }
 
-int RunDiagnose(const DiagnoseOptions& options) {
+int RunDiagnose(const DiagnoseOptions& options, std::string* output) {
   const bool json_mode = options.json;
   const bool fingerprint_mode = options.fingerprint;
   const std::string& validate_artifact_path = options.validate_artifact;
@@ -373,7 +360,6 @@ int RunDiagnose(const DiagnoseOptions& options) {
   const std::uint32_t repetitions = options.repetitions;
   const std::uint32_t duration_ms = options.duration_ms;
   const std::string& working_set_mib = options.working_set_mib;
-  const std::string& output_file = options.output;
   const std::string& section = options.section;
 
   if (section != "all" && section != "inventory" && section != "platform" &&
@@ -388,7 +374,7 @@ int RunDiagnose(const DiagnoseOptions& options) {
     const auto result =
         diagnostics::ValidateArtifactFile(validate_artifact_path);
     const std::string content = json_mode ? result.ToJson() : result.ToHuman();
-    OutputContent(content, output_file);
+    *output = content;
     return result.is_valid ? 0 : 1;
   }
 
@@ -425,7 +411,7 @@ int RunDiagnose(const DiagnoseOptions& options) {
           diagnostics::RunBandwidthBenchmark(bw_options, fingerprint);
       const std::string content =
           json_mode ? report.ToJson() : report.ToHuman();
-      OutputContent(content, output_file);
+      *output = content;
       return 0;
     }
 
@@ -447,7 +433,7 @@ int RunDiagnose(const DiagnoseOptions& options) {
     const auto report = diagnostics::RunHipAllocationBenchmark(
         allocation_options, inventory, fingerprint);
     const std::string content = json_mode ? report.ToJson() : report.ToHuman();
-    OutputContent(content, output_file);
+    *output = content;
     return report.Success() ? 0 : 1;
   }
 
@@ -458,12 +444,12 @@ int RunDiagnose(const DiagnoseOptions& options) {
     const auto fingerprint = diagnostics::GenerateMachineFingerprint(inventory);
     const std::string content =
         json_mode ? fingerprint.ToJson() : fingerprint.ToHuman();
-    OutputContent(content, output_file);
+    *output = content;
     return 0;
   }
 
   if (section == "extensions") {
-    OutputContent(ExtensionDiagnostics(json_mode), output_file);
+    *output = ExtensionDiagnostics(json_mode);
     return 0;
   }
 
@@ -473,79 +459,11 @@ int RunDiagnose(const DiagnoseOptions& options) {
       json_mode ? report.ToJson()
                 : report.ToHuman() +
                       (section == "all" ? ExtensionDiagnostics(false) : "");
-  OutputContent(content, output_file);
+  *output = content;
 
   if (report.Status() == diagnostics::DiagnosticStatus::kFail) {
     return 1;
   }
-  return 0;
-}
-
-#if defined(ENGINE_ENABLE_HIP)
-static bool IsHipRequired() {
-  const char* val = std::getenv("GUFO_REQUIRE_HIP");
-  if (!val) {
-    val = std::getenv("GUFO_REQUIRE_GPU");
-  }
-  if (!val) {
-    val = std::getenv("GUFO_REQUIRE_GFX1151");
-  }
-  return val && std::string_view(val) != "0" &&
-         std::string_view(val) != "false";
-}
-
-static void CheckGpu() {
-  std::printf("ROCm version: %d.%d.%d\n", HIP_VERSION_MAJOR, HIP_VERSION_MINOR,
-              HIP_VERSION_PATCH);
-
-  int devCount = 0;
-  hipError_t err = hipGetDeviceCount(&devCount);
-  if (err != hipSuccess) {
-    std::fprintf(stderr, "HIP error on hipGetDeviceCount: %s\n",
-                 hipGetErrorName(err));
-    if (IsHipRequired()) {
-      std::exit(1);
-    } else {
-      std::printf("SKIP: HIP device discovery failed\n");
-      return;
-    }
-  }
-
-  std::printf("HIP device count: %d\n", devCount);
-  if (devCount == 0) {
-    std::printf(
-        "No HIP device found — is kfd loaded / device in render group?\n");
-    if (IsHipRequired()) {
-      std::exit(1);
-    }
-    return;
-  }
-
-  for (int i = 0; i < devCount; ++i) {
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
-      continue;
-    }
-    std::printf("device[%d]: %s\n", i, prop.name);
-    std::printf("  arch:        %s\n", prop.gcnArchName);
-    std::printf("  computeCap:  %d.%d\n", prop.major, prop.minor);
-    std::printf("  totalMem:    %.2f GiB (unified)\n",
-                (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
-  }
-}
-#endif
-
-int RunProbe() {
-  std::printf("Hello, Strix Halo!\n");
-
-#if defined(ENGINE_ENABLE_HIP)
-  std::printf("Build: CMake, C++20, ROCm/HIP enabled\n");
-  CheckGpu();
-#else
-  std::printf("Build: CMake, C++20, CPU-only (no ROCm)\n");
-#endif
-
-  std::printf("OK\n");
   return 0;
 }
 

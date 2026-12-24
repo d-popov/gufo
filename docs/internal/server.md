@@ -2,7 +2,7 @@
 
 The complete contract of `gufo serve`: execution and queues, every endpoint and
 field, errors, lifecycle, metrics and logs. The user-facing guide is
-[server](../server.md); this page holds the detail behind it. Supported fields
+[server](../server/README.md); this page holds the detail behind it. Supported fields
 behave as documented here, and unsupported ones return explicit errors. Gufo
 doesn't reproduce OpenAI-hosted storage, billing, organization or account
 behavior.
@@ -55,7 +55,7 @@ Python may serve development tools and conformance tests, never requests.
 One `gufo` executable holds every built model graph, tokenizer and HIP kernel;
 `chat` and `prompt` drive the same scheduler without HTTP, `video` runs the H3
 route the video worker uses, and `transcribe` the ASR route. Commands and
-options are in the [command line](../cli.md).
+options are in the [command line](../cli/README.md).
 
 ## Model execution
 
@@ -1760,7 +1760,10 @@ and keeps its half of rank 0's checkpoints. Other models refuse
   result one host computes, and greedy output matches one host's. With
   `--speculative dspark` the drafter loads on the rank with more memory left,
   which logs `tp_drafter_placement`; the pair fails to start when it fits
-  neither. Image input (`--mmproj`) is refused.
+  neither. With `--mmproj` on both ranks, rank 0 sends each request's
+  expanded prompt (tokens and padded pixels) with the request, and each rank
+  encodes the images with its own encoder; the pair compares the sidecars'
+  digests at load.
 
 ```sh
 (umask 077; head -c 32 /dev/urandom > tp.token)
@@ -1781,13 +1784,13 @@ gufo serve llm --model flash-next-q4 --speculative mtp --mtp-model "$MTP" \
 | `--tp-world-size 2`, `--tp-rank 0\|1` | This host's place in the pair. |
 | `--tp-bind ADDR:PORT` (rank 0), `--tp-peer HOST:PORT` (rank 1) | Rank 0 accepts rank 1 on PORT (control), PORT+1 (cache notices) and PORT+2 (the RDMA communicator's setup); its `--port` may be none of these on the same address. |
 | `--tp-token-file PATH` | The pair's shared secret, 32 to 4096 random bytes, in a file the serving user owns with mode 0600 or 0400 (a rank refuses another user's file or one with any group or other bit, so a mounted secret needs that owner and mode). Every connection proves it and tags its frames with keys derived from it; frames are not encrypted. |
-| `--tp-transport tcp\|rdma` | How the control and cache connections carry frames after pairing (default `tcp`). |
-| `--tp-rdma-device NAME`, `--tp-rdma-port N`, `--tp-gid-index N` | The RDMA device of the tensor exchanges (required), its port and GID; `gufo diagnose --section rdma` lists them. |
+| `--tp-transport tcp\|rdma` | How the control and cache connections carry frames after pairing. Rank 1 sends rank 0 its option, its `--tp-rdma-device` and its devices over the proven control connection; rank 0 decides and announces the result, which rank 1 follows. An explicit value on either rank wins, and two that differ fail on both ranks. Without one, `rdma` when the ranks find an RDMA device pair (named or matched by cable, as below), over those devices, otherwise `tcp`, which keeps the frames on the pairing connections. `event=tp_paired` logs the transport with its devices or the reason for `tcp`. |
+| `--tp-rdma-device NAME`, `--tp-rdma-port N`, `--tp-gid-index N` | The RDMA device of the tensor exchanges, its port and GID; `gufo diagnose --section rdma` lists them. The device may differ between the ranks or be left out: the pairing and the communicator's first bootstrap round swap each rank's devices with their `node_desc`, and two active devices whose `l=`/`r=` match on the same lane are used, preferring the named ones. Names given on both ranks are kept when they are on one cable, or when either device names no cable (other drivers). |
 
 ### Link
 
 Each host needs an RDMA device on a link the two hosts share; check it as
-[two machines](../two-machines.md#hardware) shows.
+[two machines](../two-machines/README.md#hardware) shows.
 
 - **InfiniBand** cards with a direct cable need no further options.
 - **RoCE v2** needs the GID index of the address the hosts reach each other
@@ -1835,7 +1838,8 @@ sudo modprobe thunderbolt_ibverbs roce_netdev=tbv0
 gufo diagnose --section rdma   # usb4_rdma0, ...; GID 1 is the IPv4-mapped one
 ```
 
-Then pass `--tp-rdma-device usb4_rdma0 --tp-gid-index 1`. To keep the setup
+Then pass `--tp-gid-index 1`; the ranks pick their devices by cable, so
+`--tp-rdma-device` is optional. To keep the setup
 across reboots, put `blacklist thunderbolt_net` and the driver's options in
 `/etc/modprobe.d/`. Check `rx_speed` and `rx_lanes` under
 `/sys/bus/thunderbolt/devices/*/`: Strix Halo links often train at Gen2
@@ -1858,7 +1862,7 @@ over this link are in the model's
 
 `gufo.nixosModules.usb4-rdma` (`.devops/nix/usb4-rdma/`) imports the
 donnerkeule NixOS module from Gufo's `donnerkeule` flake input and sets
-`hardware.gufo-usb4-rdma`. [Two machines](../two-machines.md#set-up-the-link-on-nixos)
+`hardware.gufo-usb4-rdma`. [Two machines](../two-machines/link.md#on-nixos)
 shows the user-facing setup; the option descriptions in `module.nix` are the
 reference. What it configures, and why:
 
@@ -1940,8 +1944,13 @@ MTP files whole for that digest; later starts reuse it while the files keep
 their size and timestamps. Rank 0 waits up to 12 minutes for rank 1 to pair;
 then each rank waits up to 60 minutes for the other's load, the hashing of a
 first start included, so a load over that fails the pair. A peer that dies
-while loading is reported within the link's keepalive. Rank 1 sizes its checkpoint store from the backing rank 0's cache
-committed, and refuses to start when it cannot hold that much. Its disk tier
+while loading is reported within the link's keepalive. Once its sessions
+exist, rank 1 sends rank 0 the most cache backing it can hold
+(`tp_peer_cache_ceiling` in rank 0's log), and rank 0's automatic RAM cache
+stays within it (`ram_cache_limited` when that is below rank 0's own size).
+Rank 1 then sizes its checkpoint store from the backing rank 0's cache
+committed; only an explicit `--cache-ram-bytes` on rank 0 can exceed what
+rank 1 holds, and rank 1 then refuses to start. Its disk tier
 holds rank 1's half of what rank 0's retains, so both need `--cache-disk` with
 the same `--cache-disk-bytes`, or neither.
 
@@ -1956,6 +1965,15 @@ rank 0 sends its source, and a source rank 1 cannot rebuild breaks the pair. A
 constraint without a source (one an extension built) runs one token at a time
 and is applied on rank 0 alone. Run both under a supervisor that restarts
 them; a restarted rank pairs again.
+
+A work request that completes flushed (`IBV_WC_WR_FLUSH_ERR`) or out of
+retries (`IBV_WC_RETRY_EXC_ERR`), or creating, posting to or connecting a TP
+queue pair that fails with `ENOTCONN`, means the driver stopped the link: the
+first one fails the pair at once, and the reason reads `the RDMA link on
+<device> stopped (...)` with the reload of the driver on both hosts that
+brings it back. Retry-exceeded is also what a peer host that crashed or lost
+power leaves, so the message names that case too. The same message ends a pairing that hits a stopped link
+while it sets up. A restart without the reload fails the same way.
 
 Either rank exits at once on SIGINT or SIGTERM while it pairs or loads. Rank 0
 sends no goodbye when its HTTP server fails to start or throws, or a signal
@@ -1998,7 +2016,7 @@ apply to the submitted history, including base64 images.
 The HTTP transport bounds connection count and request-body size. The scheduler
 bounds admission and output buffering and propagates client cancellation to
 model runners. An in-flight GPU operation may finish before its request retires.
-See the [command line](../cli.md) for supported configuration flags.
+See the [command line](../cli/README.md) for supported configuration flags.
 
 **Sticky sessions.** A session is preferred for the client (key name, else
 client address) that last used it, for 15 minutes. A request that matches no live
@@ -2045,7 +2063,13 @@ positions and speculative state participate in restoration and cache isolation.
 
 `GET /health` reports process liveness. `GET /ready` returns 503 until a model
 service is ready, then reports `status` and the active model. Both read the
-recorded device state without performing GPU work on each poll.
+recorded device state without performing GPU work on each poll. A server with
+a job queue (`gufo serve video` and the media servers) adds `jobs_queued` and
+`jobs_running` to both bodies, so a proxy that stops idle servers can see a job
+that runs after its `POST` answered (#2291). The queues publish the two counts
+as atomics whenever they change, under their own lock; the health answer reads
+them without it, so the liveness lane below never waits on a job queue's sweep
+or persist.
 
 When authentication is off, a health poll that arrives with the connection
 budget spent is answered outside the request pipeline: the transport reads just
@@ -2120,9 +2144,16 @@ loss permanent for the process:
 A device call that never returns is a different failure: nothing fails, so
 nothing is probed, and the server keeps answering `/health` and sending stream
 heartbeats while generation has stopped. `--stall-timeout-ms MS` bounds that.
-Progress means a request being admitted, a work unit starting, a pending
-checkpoint capture completing or the idle wait returning. When the scheduler has work but none of those
-happens for `MS`, it logs
+Progress means a request being admitted, a work unit starting, a runner
+polling a request's cancellation check, a pending checkpoint capture
+completing, or the idle wait returning. Runners poll that check between the
+device calls of a prompt pass. A pass over a long prompt keeps progressing
+for as long as it runs, and a pass stuck in a device call does not. A runner
+must therefore not poll the check while it waits for the device, or a hung
+kernel would look like progress. Loom runs
+a pass as one call without polling, and the TP=2 runner keeps the check from
+its model. For those two runners, a pass counts only when it starts. When the
+scheduler has work but none of those happens for `MS`, it logs
 `event=device_lost remedy=restart reason=scheduler made no progress for <MS> ms`
 and follows the lost-device path above, including the exit with status 75 and
 the `gufo_device_lost_total` increment. This covers a hang on the scheduler
@@ -2467,15 +2498,19 @@ When the scheduler finishes or cancels a request, whether or not the client
 reads the result, it adds the request's cached prompt tokens
 (`llamacpp:prompt_tokens_cached_total`), prefill and decode seconds
 (`llamacpp:prompt_seconds_total`, `llamacpp:tokens_predicted_seconds_total`),
-speculative verification rounds (`llamacpp:spec_decode_num_drafts_total`),
-proposed and accepted draft tokens
+and raises `llamacpp:n_tokens_max` to its prompt plus generated tokens. A
+request counts even if the client disconnects before reading it; requests that
+fail in the scheduler, such as on a deadline or a runner error, add none of
+these. Speculative verification rounds
+(`llamacpp:spec_decode_num_drafts_total`), proposed and accepted draft tokens
 (`llamacpp:spec_decode_num_draft_tokens_total`,
-`llamacpp:spec_decode_num_accepted_tokens_total`), proposed and accepted
+`llamacpp:spec_decode_num_accepted_tokens_total`) and proposed and accepted
 prompt-lookup copies (`gufo_spec_lookup_tokens_total`,
-`gufo_spec_lookup_accepted_tokens_total`), and raises
-`llamacpp:n_tokens_max` to its prompt plus generated tokens. A request counts
-even if the client disconnects before reading it; requests that fail in the
-scheduler, such as on a deadline or a runner error, add none of these.
+`gufo_spec_lookup_accepted_tokens_total`) instead advance after each decode
+step, like the token counters, so a failed request keeps the steps it ran.
+llama-server adds its `spec_decode` counters only when a request ends; the
+totals are the same once requests have finished. Backends that do not run
+through the scheduler add them when the request ends.
 `llamacpp:kv_cache_usage_ratio` is the in-flight prompt and generated tokens
 over the sum of all session contexts (sessions times context without session
 classes); retained cache entries are not counted.
@@ -2512,18 +2547,22 @@ index in the session pool, the same `id` `/slots` reports:
 | `gufo_slot_prefill_seconds_total{slot}` | counter | Timed prefill work of the session's requests. |
 | `gufo_slot_generated_tokens_total{slot}` | counter | Tokens generated by the session's requests. |
 | `gufo_slot_decode_seconds_total{slot}` | counter | Timed decode work of the session's requests. |
+| `gufo_slot_draft_tokens_total{slot}` | counter | Draft tokens the session's requests proposed. |
+| `gufo_slot_draft_accepted_tokens_total{slot}` | counter | Draft tokens the session's requests accepted. |
 
 `rate(gufo_slot_generated_tokens_total[1m]) /
-rate(gufo_slot_decode_seconds_total[1m])` is each session's decode speed. The
+rate(gufo_slot_decode_seconds_total[1m])` is each session's decode speed, and
+`rate(gufo_slot_draft_accepted_tokens_total[1m]) /
+rate(gufo_slot_draft_tokens_total[1m])` its current draft acceptance. The
 scheduler creates the series for every session when it starts, so there is one
 series per session index the process has run and no per-request label. A
 model reload whose pool is no larger reuses the indices; a draining scheduler
 and its replacement can both add to the same index. Idle sessions stop
 advancing, and the counters reset only with the process.
 
-The token counters advance exactly where `llamacpp:prompt_tokens_total` and
-`llamacpp:tokens_predicted_total` do, so their sum over `slot` equals those
-counters for scheduled requests. Backends that do not run through the
+The token counters advance exactly where `llamacpp:prompt_tokens_total`,
+`llamacpp:tokens_predicted_total` and the two `spec_decode` token counters do,
+so their sum over `slot` equals those counters for scheduled requests. Backends that do not run through the
 scheduler add only to the aggregate counters. The seconds counters take the
 request's own `timings.prompt_ms` and `timings.predicted_ms` as they grow:
 after each prefill chunk and decode step, and once more when the request ends.
@@ -2558,7 +2597,14 @@ prompt, `n_prompt_tokens_cache` the tokens restored from cache, and
 `timings.prompt_n`. `next_token[0].n_decoded` counts generated tokens and
 `n_remain` the remaining token budget. `prompt_ms` and `predicted_ms` are the
 request's timed prefill and decode work so far, as its session's `/metrics`
-counters have recorded it. Idle slots report zero counts and times and
+counters have recorded it. `draft_rounds`, `draft_proposed` and
+`draft_accepted` are the request's speculative verification rounds and proposed
+and accepted draft tokens so far, updated after each decode step; when the
+request ends they equal the `draft_rounds`, `draft_proposed` and
+`draft_accepted` of its log line, and `timings.draft_rounds`, `draft_n` and
+`draft_n_accepted`. They are gufo fields; llama-server's `/slots` has none.
+A long request whose acceptance stays far above the model's usual rate is
+often repeating itself. Idle slots report zero counts and times and
 `n_remain` -1. `task_id` and `state` (0 idle, 1 processing) remain for older
 clients; `prompt` is always empty.
 Slots and metrics are separate snapshots; requests can advance between polls.
@@ -2802,6 +2848,8 @@ lazily in the worker. Control characters are escaped in log lines.
   including that `--log-level` and `-v` change the emitted log rather than only
   parsing.
 - `openai_chat_test`: chat parsing, streaming, images, tools and sampling controls.
+- `deepseek41flash_openai_chat_test`: the same chat API cases with DeepSeek
+  V4.1's tool dialect and chat template, built with that extension.
 - `chat_request_test`: the Rust request decoder for Chat Completions, Responses
   and Messages through its C++ caller: expected requests, rejections and calls.
 - `embedding_request_test`: the Rust embeddings request decoder through its C++

@@ -58,6 +58,8 @@ struct TextServeConfig {
   std::size_t cache_disk_staging_bytes = 0;
   /// --cache-disk-max-age; zero keeps disk checkpoints until space is needed.
   std::chrono::seconds cache_disk_max_age{0};
+  /// --cache-events: serve GET /cache and GET /cache/events (experimental).
+  bool cache_events = false;
   bool log_progress = false;
   bool enable_yarn = false;
   std::string trace_path;
@@ -84,8 +86,10 @@ struct TextServeConfig {
   std::string tp_peer;
   /// The pair's shared secret: the whole file, at least 32 random bytes.
   std::filesystem::path tp_token_file;
-  /// How the control and bulk connections carry their frames: tcp or rdma.
-  std::string tp_transport = "tcp";
+  /// How the control and bulk connections carry their frames: tcp, rdma, or
+  /// empty when `--tp-transport` was not given and rank 0 chooses while the
+  /// ranks pair (DecideTpTransport).
+  std::string tp_transport;
   std::string tp_rdma_device;
   std::uint32_t tp_rdma_port = 1;
   std::optional<std::uint32_t> tp_gid_index;

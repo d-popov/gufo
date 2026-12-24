@@ -453,6 +453,11 @@ public:
     return prefill_prompt_end_;
   }
 
+  /// Installs the host's cancellation check for the leased request; an empty
+  /// check clears it. A runner may poll it between device calls and stop when
+  /// it returns true. The serve scheduler counts each poll as progress for
+  /// --stall-timeout-ms, so a runner must not poll it while it waits for a
+  /// device call to complete; a hung device would then look like progress.
   virtual void SetCancellationCheck(const CancellationCheck&) {}
 
   /// Set by the host for the next Prefill or PrefillThrough call only, with
@@ -770,10 +775,13 @@ public:
   /// For a runner that publishes ToolDialectId() and ReasoningDelimiters()
   /// markup but whose model writes another spelling: the spelling grammars
   /// must constrain. std::nullopt (the default) uses the published one.
-  /// Parsing follows the published dialect, except that a Qwen spelling
-  /// whose values carry no framing newlines (`parameter_open` "<parameter=",
-  /// `raw_value_open` without a final '\n', `value_close` "</parameter>")
-  /// makes Qwen calls keep every byte of a value up to its "</parameter>".
+  /// Parsing follows the published dialect, with two exceptions for a Qwen
+  /// spelling. Values without framing newlines (`parameter_open`
+  /// "<parameter=", `raw_value_open` without a final '\n', `value_close`
+  /// "</parameter>") make Qwen calls keep every byte of a value up to its
+  /// "</parameter>". With `reasoning_header`, a compact header (`open` +
+  /// `name_prefix` "<tool_call><function=") ends reasoning in the parsers
+  /// where the grammar ends it, instead of "<tool_call>\n<function=".
   [[nodiscard]] virtual std::optional<sampling::JsonConstraint::ToolSyntax>
   ToolGrammarSyntax(const ChatRequest&) const {
     return std::nullopt;
@@ -1309,6 +1317,10 @@ struct TextProvider {
   bool accepts_unsized_tensors = false;
   /// Draft settings per speculative backend the provider supports.
   std::vector<TextSpeculativeDefaults> speculative_defaults{};
+  /// Whether `bench_driver` measures simultaneous requests: values above 1 in
+  /// `TextBenchOptions::concurrency`. Without it, `gufo bench` refuses them
+  /// before loading weights, for the driver and for the shared runner alike.
+  bool bench_concurrency = false;
 };
 
 void RegisterTextProvider(TextProvider provider);

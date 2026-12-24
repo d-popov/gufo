@@ -270,11 +270,10 @@ struct ComponentTextCache::Impl {
     return queue ? queue->WritesAhead(id) : SIZE_MAX;
   }
   // How long `candidate` alone is worth waiting for: its saving, within
-  // kWriteWaitCap for a prefix of the prompt and other_write_wait_cap for
-  // another conversation's write.
+  // own_write_wait_cap for a prefix of the prompt, else other_write_wait_cap.
   double WaitSeconds(const WriteCandidate& candidate) const {
     const auto cap = candidate.own
-                         ? std::chrono::duration<double>(kWriteWaitCap)
+                         ? std::chrono::duration<double>(own_write_wait_cap)
                          : std::chrono::duration<double>(other_write_wait_cap);
     return std::min(candidate.saved, cap.count());
   }
@@ -403,9 +402,8 @@ struct ComponentTextCache::Impl {
         const auto now = Clock::now();
         auto until = now;
         for (const auto& candidate : worthy) {
-          const auto cap = candidate.own
-                               ? std::chrono::milliseconds(kWriteWaitCap)
-                               : other_write_wait_cap;
+          const auto cap =
+              candidate.own ? own_write_wait_cap : other_write_wait_cap;
           until = std::max(
               until,
               std::min(
@@ -593,7 +591,7 @@ struct ComponentTextCache::Impl {
     return nullptr;
   }
   cache::DiskFileId nonce{};
-  Events events;
+  Events events{[this](const cache::Identity& tree) { return DigestOf(tree); }};
   // Durable descriptions in the index retain a Store facade until index and
   // retention teardown have finished using its publication pins.
   std::unique_ptr<cache::DiskStore> disk;
@@ -645,9 +643,14 @@ struct ComponentTextCache::Impl {
   // writing at about 0.4 GB/s published 2 s in, and the 5 s cap timed out
   // on the two queued behind it.
   static constexpr std::chrono::milliseconds kOtherWriteWaitCap{1500};
-  // kOtherWriteWaitCap, or a test's WriteWaitTesting at construction.
-  std::chrono::milliseconds other_write_wait_cap{
-      write_wait_testing ? write_wait_testing->other_cap : kOtherWriteWaitCap};
+  // kOtherWriteWaitCap and kWriteWaitCap, or a test's WriteWaitTesting at
+  // construction; 32-bit, so sizeof(Impl), which is charged, stays the same.
+  using WaitCap = std::chrono::duration<std::int32_t, std::milli>;
+  WaitCap other_write_wait_cap{std::chrono::duration_cast<WaitCap>(
+      write_wait_testing ? write_wait_testing->other_cap : kOtherWriteWaitCap)};
+  WaitCap own_write_wait_cap{std::chrono::duration_cast<WaitCap>(
+      write_wait_testing ? write_wait_testing->own_cap.value_or(kWriteWaitCap)
+                         : kWriteWaitCap)};
   // After this many consecutive timeouts a slot's acquires wait at most
   // once in 2^kWriteWaitBackoffSteps (AwaitWrites): at most 5 s per 16
   // turns for a write that cannot finish in time. The count is per slot, not
@@ -710,7 +713,8 @@ struct ComponentTextCache::Impl {
     return std::make_shared<SlotPin>(live_self, slot);
   }
   // At most one pressure demotion may hold payload beyond logical removal.
-  // A full queue or this occupied slot drops further victims immediately.
+  // A full queue or this occupied slot drops further victims: holding more
+  // would only make the capture in need evict others instead (#2340).
   std::shared_ptr<const cache::Checkpoint> demotion;
   cache::CheckpointId demotion_id{};
   std::size_t disk_capacity{}, disk_step{};
@@ -726,6 +730,7 @@ struct ComponentTextCache::Impl {
   bool ram_enabled{true};
   // A host-pressure episode was logged; cleared when the shortfall ends.
   bool host_pressure_reported{};  // Packed: sizeof(Impl) is charged.
+  std::atomic<std::uint32_t> dropped_demotions{};  // Never reached disk.
   // This cache's own share of the state pages it may hold (see budget).
   std::size_t lender_grant{};
   // Checkpoints evicted so sessions could borrow their pages back.
@@ -737,11 +742,10 @@ struct ComponentTextCache::Impl {
   cache::ResourceCharge metadata;
 
   // Sizes a streamed model's expert cache once the sessions exist and the
-  // prompt cache committed its backing: what the cache holds plus the host
-  // memory available now, less the runner's headroom and the prompt-cache
-  // budget still to commit (`backing_bytes` beyond what was prepared). The
-  // backing may hold less than it prepares: the log reports what it
-  // committed.
+  // prompt cache committed its backing: what the cache holds plus the memory it
+  // may grow into (Store::AvailableBytes), less the runner's headroom and, in
+  // host memory, the prompt-cache budget still to commit (`pending`, logged
+  // with what the backing committed, which may be less than it prepared).
   void FitExpertCache(const TextRunnerExpertCacheClaim& claim,
                       std::size_t backing_bytes) const {
     if (!claim.store)
@@ -769,8 +773,9 @@ struct ComponentTextCache::Impl {
                                         ? resources->committed_backing_bytes()
                                         : prepared;
     const std::uint64_t cached = claim.store->GetStats().cache_bytes;
-    const std::uint64_t available = ext::HostAvailableBytes();
-    const std::uint64_t keep = claim.headroom_bytes + pending;
+    const std::uint64_t available = claim.store->AvailableBytes();
+    const std::uint64_t keep =
+        claim.headroom_bytes + (claim.store->InDeviceMemory() ? 0 : pending);
     const std::uint64_t grant =
         available > keep ? cached + (available - keep)
                          : cached - std::min(cached, keep - available);
@@ -799,7 +804,8 @@ struct ComponentTextCache::Impl {
        std::span<const TextSessionClass> session_classes, std::size_t ram,
        std::size_t slot_ceiling,
        const std::optional<TextRunnerDiskCacheOptions>& options,
-       bool automatic_ram, bool ram_on, TextRunnerExpertCacheClaim experts)
+       bool automatic_ram, bool ram_on, TextRunnerExpertCacheClaim experts,
+       std::function<std::size_t()> automatic_ram_limit)
       : runner(std::move(runner)),
         // Disk transfers lease one fixed pinned staging buffer: one piece for
         // writes, whose speed a larger piece does not change (#562), and
@@ -942,6 +948,7 @@ struct ComponentTextCache::Impl {
     // RAM cache limit for a runner that pins its slots; computed before the
     // branch below so a short host refuses the load before anything commits.
     std::size_t pinned{}, limit{}, borrowable{}, own_grant{};
+    mem::UsableBorrow usable{};
     if (ram_enabled && resources->commit_backing) {
       const auto claim = this->runner->ResourceClaim();
       // This observation is after slots and disk recovery allocated. Pinned
@@ -960,6 +967,7 @@ struct ComponentTextCache::Impl {
       // Promised but unwritten session state the cache may borrow; its
       // pages go back to the sessions on demand. Zero without lending.
       borrowable = mem::StateLedger::Process().BorrowableBytes();
+      usable = mem::UsableBorrowForHost(borrowable);
       const auto automatic =
           SaturatingAdd(SaturatingAdd(measured, owned / 2), borrowable);
       const auto host_ceiling =
@@ -979,8 +987,20 @@ struct ComponentTextCache::Impl {
       const auto requested = ram;
       max_bytes = ceiling > staging ? ceiling - staging : 0;
       ram = std::min(ram, max_bytes);
-      if (automatic_ram)
-        ram = std::min(ram, automatic);
+      // A bound from outside this host, asked now that the slots exist: a
+      // TP2 rank 0 waits here for what rank 1's store can hold.
+      const auto outside = automatic_ram && automatic_ram_limit
+                               ? automatic_ram_limit()
+                               : std::numeric_limits<std::size_t>::max();
+      if (automatic_ram) {
+        if (outside < std::min(ram, automatic))
+          Logger::Info("cache",
+                       "schema=component-cache-v1 event=ram_cache_limited "
+                       "automatic_bytes=" +
+                           std::to_string(std::min(ram, automatic)) +
+                           " limit_bytes=" + std::to_string(outside));
+        ram = std::min({ram, automatic, outside});
+      }
       // Within the host ceiling and the limit the slots allocated under. Other
       // charges above the budget are refused here, as without pins.
       limit = std::min(
@@ -993,7 +1013,7 @@ struct ComponentTextCache::Impl {
             max_bytes > borrowable ? max_bytes - borrowable : 0;
         auto own = std::min(requested, own_max);
         if (automatic_ram)
-          own = std::min(own, automatic - borrowable);
+          own = std::min({own, automatic - borrowable, outside});
         const auto own_limit = std::min(
             {SaturatingAdd(own, pinned), own_max, ledger.Limits().ram_bytes});
         own_grant = std::min(own, own_limit > pinned ? own_limit - pinned : 0);
@@ -1009,9 +1029,8 @@ struct ComponentTextCache::Impl {
               " slot_pinned_bytes=" + std::to_string(pinned) +
               " staging_capacity_bytes=" + std::to_string(staging) +
               " ledger_ram_bytes=" + std::to_string(charged) +
-              " borrowable_bytes=" + std::to_string(borrowable) +
-              " proposed_grant_bytes=" + std::to_string(granted) +
-              " additional_bytes=" +
+              BorrowFields(borrowable, usable) + " proposed_grant_bytes=" +
+              std::to_string(granted) + " additional_bytes=" +
               std::to_string(SaturatingAdd(
                   granted - std::min(granted, owned_manifest_bytes), staging)));
       // The ceiling is measured after the slots allocated. When they leave
@@ -1020,21 +1039,24 @@ struct ComponentTextCache::Impl {
       // (#1053). An explicit budget below the other charges is the
       // operator's setting, not the host's state.
       const bool host_bound = automatic_ram || ram < requested;
-      if (max_bytes < charged || !granted || (limit < charged && host_bound)) {
-        Logger::Warn("cache",
-                     "schema=component-cache-v1 event=ram_cache_refused "
-                     "sessions=" +
-                         std::to_string(count) + " " +
-                         ext::DescribeHostMemory(ext::SampleHostMemory()));
-        throw std::runtime_error(HostReserveMessage(
-            count, requested, max_bytes > pinned ? max_bytes - pinned : 0));
-      }
+      const bool outside_bound = automatic_ram && outside < automatic;
+      if (outside_bound && (!granted || limit < charged))
+        throw std::runtime_error(
+            "the TP peer can hold " + std::to_string(outside) +
+            " bytes of prompt cache, below the " + std::to_string(charged) +
+            " bytes this cache already holds for its sessions and metadata: "
+            "free host memory on the peer, or run both ranks with "
+            "--cache-ram-bytes off");
+      if (max_bytes < charged || !granted || (limit < charged && host_bound))
+        RefuseRamAdmission(count, requested,
+                           max_bytes > pinned ? max_bytes - pinned : 0, usable);
       if (limit < charged)
         throw std::runtime_error(
             "--cache-ram-bytes " + std::to_string(requested) +
             " is below the " + std::to_string(charged) +
             " bytes the cache already holds for its sessions and metadata");
     }
+    LenderGrantGuard lender_guard;
     if (!ram_enabled) {
       // Only disk captures copy through backing, so without a disk cache no
       // pool exists.
@@ -1046,7 +1068,7 @@ struct ComponentTextCache::Impl {
           // The staging backing is all the cache's own: no part of it stands
           // for promised session state, and it lends no pages (#1260).
           lender_grant = ram;
-          mem::StateLedger::Process().AddLenderGrant(lender_grant);
+          lender_guard.Add(lender_grant);
           resources->commit_backing(ram);
         } else {
           // No pool exists, so a payload allocation must fail, not crash.
@@ -1068,8 +1090,9 @@ struct ComponentTextCache::Impl {
       // its own; only those beyond it stand for promised session state. The
       // backing reads it while committing.
       lender_grant = borrowable ? std::min(own_grant, ram) : ram;
-      mem::StateLedger::Process().AddLenderGrant(lender_grant);
+      lender_guard.Add(lender_grant);
       resources->commit_backing(ram);
+      LogDeferredBacking(*resources, ram, borrowable, usable);
       slot_pinned_bytes = pinned;
     } else {
       // Slots allocated under the host ceiling; return to the budget. This
@@ -1124,13 +1147,13 @@ struct ComponentTextCache::Impl {
         const auto* compatibility = Join(durable.Manifest().compatibility);
         if (!compatibility)
           continue;
-        // The store holds no recovered tokens: rebuild each from the
-        // catalog's trie, one checkpoint at a time.
+        // The store holds no recovered tokens: rebuild each from the trie.
         const auto id = durable.Manifest().checkpoint;
         (void)catalog->VisitTokens(id, [&](std::span<const cache::Token> t) {
           (void)index.Insert(*compatibility, catalog->Find(id), t);
         });
       }
+      events.Observe(*catalog, options->directory);
       streaming = std::make_unique<cache::StreamedStore>(
           ledger, *disk, ledger.Limits().staging_bytes, resources->staging,
           resources->stream);
@@ -1255,6 +1278,7 @@ struct ComponentTextCache::Impl {
               ~ReleaseTokens() { store.ReleaseTokens(id); }
             } const release{*disk, id};
             if (!success) {
+              dropped_demotions += was_demoted;
               if (completed && completed->coverage &&
                   completed->coverage.use_count() > 1 &&
                   !std::ranges::all_of(completed->coverage->provides,
@@ -1386,12 +1410,17 @@ struct ComponentTextCache::Impl {
     }
     if (queue && ram_enabled)
       retention.SetDemotion([this](auto checkpoint) {
-        if (!demotion_id.value &&
-            checkpoint->Purpose() != cache::CheckpointPurpose::kGrid &&
-            !OnDisk(*checkpoint)) {
-          demotion_id = checkpoint->Id();
-          demotion = std::move(checkpoint);
+        if (checkpoint->Purpose() == cache::CheckpointPurpose::kGrid ||
+            OnDisk(*checkpoint))
+          return;
+        if (demotion_id.value) {
+          ++dropped_demotions;
+          LogPersistenceSkipped("demotion_pending", checkpoint->Boundary(),
+                                "demotion", checkpoint->Id(), demotion_id);
+          return;
         }
+        demotion_id = checkpoint->Id();
+        demotion = std::move(checkpoint);
       });
     if (ram_enabled && !automatic_ram)
       WarnBudgetBelowContext();
@@ -1416,6 +1445,7 @@ struct ComponentTextCache::Impl {
             " ram_cache=" + (ram_enabled ? "on" : "off") +
             " disk_backing_bytes=" + std::to_string(disk_backing) +
             " borrowable_bytes=" + std::to_string(borrowable) +
+            " usable_borrow_bytes=" + std::to_string(usable.bytes) +
             " own_grant_bytes=" + std::to_string(lender_grant));
     // Sessions that need pages back while the host is at its floor evict
     // checkpoints here, as capture pressure does: the state pool's thread
@@ -1435,6 +1465,7 @@ struct ComponentTextCache::Impl {
           ++state_sheds;
         return reclaimed;
       });
+    lender_guard.Disarm();
   }
   // Capture backing is planned from the provider's adapter. A class adapter
   // must name the same components and need no larger payload.
@@ -1685,15 +1716,8 @@ struct ComponentTextCache::Impl {
                                      std::move(sources));
     // Log outside the serving mutex.
     const auto skipped = [&](const char* reason) {
-      try {
-        Logger::Info("cache",
-                     std::string("schema=component-cache-v1 "
-                                 "event=persistence_skipped reason=") +
-                         reason +
-                         " tokens=" + std::to_string(checkpoint->Boundary()) +
-                         " source=" + (demoting ? "demotion" : "checkpoint"));
-      } catch (...) {
-      }
+      LogPersistenceSkipped(reason, checkpoint->Boundary(),
+                            demoting ? "demotion" : "checkpoint");
       return std::size_t{0};
     };
     std::size_t pending_slot;
@@ -1863,9 +1887,15 @@ struct ComponentTextCache::Impl {
     bool queued = false;
     try {
       queued = Persist(checkpoint, true) != 0;
+    } catch (const std::exception& error) {
+      LogPersistenceSkipped(PersistenceError(error), checkpoint->Boundary(),
+                            "demotion", checkpoint->Id());
     } catch (...) {
+      LogPersistenceSkipped("error", checkpoint->Boundary(), "demotion",
+                            checkpoint->Id());
     }
     if (!queued) {
+      ++dropped_demotions;
       const std::lock_guard lock(mutex);
       if (demotion_id == checkpoint->Id())
         demotion_id = {};
@@ -1920,15 +1950,7 @@ struct ComponentTextCache::Impl {
     };
     const auto skipped = [&](const char* reason) {
       let_go();
-      try {
-        Logger::Info("cache",
-                     std::string("schema=component-cache-v1 "
-                                 "event=persistence_skipped reason=") +
-                         reason + " tokens=" +
-                         std::to_string(capture->manifest.tokens.size()) +
-                         " source=capture");
-      } catch (...) {
-      }
+      LogPersistenceSkipped(reason, capture->manifest.tokens.size(), "capture");
       return std::size_t{0};
     };
     // Both the prefix lookup and the job reserve metadata. If either
@@ -2222,8 +2244,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
                                             ancestor->Manifest().checkpoint,
                                             ancestor->Epoch(), capture_tokens)))
       ancestor.reset();
-    // Inputs are known up to the prompt: a longer checkpoint's input is
-    // its prompt's, as for this capture (capture_input).
+    // A longer checkpoint has its prompt's input, as here (capture_input).
     if (ancestor &&
         ancestor->Manifest().input !=
             At(input, std::min(ancestor->TokenCount(), prompt.size())))
@@ -2274,6 +2295,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
                                       : entry->history->Lineage();
   manifest.compatibility = digest();
   manifest.input = capture_input;
+  cache->events.Describe(manifest.checkpoint, input);
   manifest.tokens = capture_tokens;
   manifest.purpose = generated_frontier ? cache::CheckpointPurpose::kGenerated
                      : purpose == SnapshotPurpose::kBranchPoint
@@ -2526,22 +2548,15 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
 }
 
 ComponentTextCache::ComponentTextCache(
-    std::shared_ptr<TextModelRunner> runner, std::size_t count, std::size_t ram,
-    const std::optional<TextRunnerDiskCacheOptions>& disk, bool automatic_ram,
-    std::size_t ceiling, bool ram_enabled, TextRunnerExpertCacheClaim experts)
-    : ComponentTextCache(runner,
-                         std::array{TextSessionClass{
-                             .name = {}, .count = count, .max_context = 0}},
-                         ram, disk, automatic_ram, ceiling, ram_enabled,
-                         std::move(experts)) {}
-ComponentTextCache::ComponentTextCache(
     std::shared_ptr<TextModelRunner> runner,
     std::span<const TextSessionClass> classes, std::size_t ram,
     const std::optional<TextRunnerDiskCacheOptions>& disk, bool automatic_ram,
-    std::size_t ceiling, bool ram_enabled, TextRunnerExpertCacheClaim experts)
+    std::size_t ceiling, bool ram_enabled, TextRunnerExpertCacheClaim experts,
+    std::function<std::size_t()> automatic_ram_limit)
     : impl_(std::make_unique<Impl>(std::move(runner), classes, ram,
                                    std::max(ram, ceiling), disk, automatic_ram,
-                                   ram_enabled, experts)) {}
+                                   ram_enabled, experts,
+                                   std::move(automatic_ram_limit))) {}
 ComponentTextCache::DiskMetadataTesting::DiskMetadataTesting(
     std::size_t allowance, std::function<void(cache::DiskStore&)> hook)
     : allowance_bytes(allowance),
@@ -2560,8 +2575,8 @@ ComponentTextCache::DiskClockTesting::~DiskClockTesting() {
   disk_clock_testing = previous_;
 }
 ComponentTextCache::WriteWaitTesting::WriteWaitTesting(
-    std::chrono::milliseconds cap)
-    : other_cap(cap), previous_(write_wait_testing) {
+    std::chrono::milliseconds cap, std::optional<std::chrono::milliseconds> own)
+    : other_cap(cap), own_cap(own), previous_(write_wait_testing) {
   write_wait_testing = this;
 }
 ComponentTextCache::WriteWaitTesting::~WriteWaitTesting() {
@@ -3296,6 +3311,12 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
   }
 }
 
+std::optional<cache::PersistenceQueueStats>
+ComponentTextCache::PersistenceStats() const {
+  if (!impl_->queue)
+    return std::nullopt;
+  return impl_->queue->Stats();
+}
 std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
     std::span<const ContinuationToken> prompt, const TextPromptContext* context,
     std::uint64_t checkpoint_id, std::size_t session_class) const {
@@ -4036,6 +4057,7 @@ std::size_t ComponentTextCache::Lease::PublishSnapshot(
     return 0;
   auto retain = impl_->Retain(tokens);
   retain.preserve_source = preserve;
+  impl_->cache->events.Describe(component->checkpoint->Id(), impl_->input);
   bool admitted;
   {
     const std::lock_guard lock(impl_->cache->mutex);
@@ -4327,6 +4349,7 @@ ComponentCacheMetrics ComponentTextCache::Lease::Metrics() const {
   report.ledger = impl_->cache->ledger.Snapshot();
   if (impl_->cache->queue)
     report.persistence = impl_->cache->queue->Stats();
+  report.dropped_demotions = impl_->cache->dropped_demotions;
   for (const auto& entry : impl_->cache->entries) {
     const auto spill = entry->slot->Metrics();
     report.spill.idle_bytes += spill.idle_bytes;

@@ -44,6 +44,7 @@ using detail::kNoSession;
 using detail::OutputBudget;
 using detail::OutputPiece;
 using detail::PromptBudget;
+using detail::RecordDecodeStepDrafts;
 using detail::ScheduledRequest;
 using detail::SessionTable;
 
@@ -861,6 +862,12 @@ struct TextGenerationScheduler::Impl {
       state.prefill_ms =
           request->live_prefill_ms.load(std::memory_order_relaxed);
       state.decode_ms = request->live_decode_ms.load(std::memory_order_relaxed);
+      state.draft_rounds =
+          request->live_draft_rounds.load(std::memory_order_relaxed);
+      state.draft_tokens =
+          request->live_draft_tokens.load(std::memory_order_relaxed);
+      state.draft_accepted_tokens =
+          request->live_draft_accepted_tokens.load(std::memory_order_relaxed);
       state.remaining_tokens =
           request->token_limit - std::min(generated, request->token_limit);
     }
@@ -1726,7 +1733,8 @@ struct TextGenerationScheduler::Impl {
           };
         request->runner_request = runner_pool->Acquire(
             std::move(request->prompt), request->sampling,
-            [weak_request, stop_token] {
+            [this, weak_request, stop_token] {
+              progress.fetch_add(1, std::memory_order_relaxed);
               const auto request = weak_request.lock();
               return stop_token.stop_requested() || request == nullptr ||
                      CancellationRequested(request) ||
@@ -2110,11 +2118,7 @@ struct TextGenerationScheduler::Impl {
           request->token_limit - request->result.tokens.size() +
           (request->preview_token.has_value() ? 1 : 0);
       const auto step = request->runner_request.DecodeStep(remaining);
-      request->result.draft_rounds += step.draft_rounds;
-      request->result.draft_tokens += step.draft_tokens;
-      request->result.draft_accepted_tokens += step.draft_accepted_tokens;
-      request->result.lookup_tokens += step.lookup_tokens;
-      request->result.lookup_accepted_tokens += step.lookup_accepted_tokens;
+      RecordDecodeStepDrafts(*request, step);
 
       CheckPreviewResult(request, step);
       for (const auto& selection : step.selections) {
@@ -2427,12 +2431,7 @@ struct TextGenerationScheduler::Impl {
                 : (runner_pool->capacity() == 1 ? "serial-c1"
                                                 : "serial-fallback");
       }
-      item.request->result.draft_rounds += step.draft_rounds;
-      item.request->result.draft_tokens += step.draft_tokens;
-      item.request->result.draft_accepted_tokens += step.draft_accepted_tokens;
-      item.request->result.lookup_tokens += step.lookup_tokens;
-      item.request->result.lookup_accepted_tokens +=
-          step.lookup_accepted_tokens;
+      RecordDecodeStepDrafts(*item.request, step);
 
       bool published = true;
       try {
@@ -3025,11 +3024,11 @@ struct TextGenerationScheduler::Impl {
   // Prompt tokens prefilled since startup; prompts age by others' share.
   std::size_t prefilled_tokens{0};
   std::atomic<std::uint64_t> next_request_id{1};
-  // Written by the scheduler thread and read by the stall monitor. `progress`
-  // advances when a request is admitted, a work unit starts, a pending
-  // capture completes or an idle wait returns; `loop_working` is false only
-  // inside that idle wait. A loop that only polls a capture which never
-  // completes makes no progress.
+  // Read by the stall monitor. `progress` advances when a request is
+  // admitted, a work unit starts, a runner polls a request's cancellation
+  // check, a pending capture completes or an idle wait returns;
+  // `loop_working` is false only inside that idle wait. A loop that only
+  // polls a capture which never completes makes no progress.
   std::atomic<std::uint64_t> progress{0};
   std::atomic<bool> loop_working{false};
   // Shared session state events (#715), for /metrics.

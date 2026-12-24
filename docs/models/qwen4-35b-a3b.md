@@ -4,15 +4,28 @@ Qwen4 35B-A3B is a mixture-of-experts model that reads text and images and
 writes text. Gufo runs it in two sizes, Q4 and Q8, and speeds up generation
 with a small helper model called a drafter.
 
-## Install
+## Run
 
 ```sh
-gufo model install qwen4-35b-a3b-q4    # or qwen4-35b-a3b-q8
+gufo serve llm --model qwen4-35b-a3b-q4    # or qwen4-35b-a3b-q8
 ```
 
-This downloads the model, its image support and the DFlash2 drafter, and
-prints their paths. Q4 needs about 37 GB of disk; Q8 needs about 63 GB and
-generates text at about half Q4's speed.
+The first start [downloads](README.md#model-files) the model, its image
+projector and the DFlash2 drafter, and every start loads all three. Q4 needs
+about 37 GB of disk; Q8 needs about 63 GB and generates text at about half
+Q4's speed.
+
+**DFlash2** is the fastest way to run this model. The drafter guesses several
+tokens ahead and the model checks every guess, so the answers are exactly the
+ones the model would give on its own, only faster.
+
+`--speculative mtp` uses the model's own multi-token prediction head instead,
+also faster than plain generation. It is an optional file: a first start with
+that option downloads it, and `gufo model install qwen4-35b-a3b-q4 --component
+mtp` adds it later. `--speculative off` generates one token per step. See
+[speculative decoding](../speculative.md).
+
+## Files
 
 To download the files yourself:
 
@@ -23,30 +36,18 @@ To download the files yourself:
 | `mmproj-BF16.gguf` | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-BF16.gguf) | Images |
 | `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` | [gufo-org/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF) | DFlash2 |
 
-Pass the first of the two model files to `--model`; Gufo finds the other.
-
-## Run
-
-```sh
-gufo serve llm --model qwen4-35b-a3b-q4 \
-  --speculative dflash2 --dflash-model <drafter path printed by install>
-```
-
-**DFlash2** is the fastest way to run this model. The drafter guesses several
-tokens ahead and the model checks every guess, so the answers are exactly the
-ones the model would give on its own, only faster.
-
-Without the drafter, `--speculative mtp` uses the model's own built-in
-predictor. It needs no extra file and is still faster than plain generation.
-
-To accept images, add `--mmproj <path>` with the image projector path that
-`gufo model install` printed.
+Pass the first of the two model files to `--model`; Gufo finds the other. Give
+the drafter with `--dflash-model` and the projector with `--mmproj`.
 
 The native context is 1,048,576 tokens. At smaller limits, use
-[`--session-class`](../cli.md#text-models) to serve different context sizes
+[`--session-class`](../internal/server.md#session-classes) to serve different context sizes
 from one loaded copy of the weights. For example, replace `--context` and
 `--sessions` with `--session-class qwen4-35b-a3b=1x196608` and
 `--session-class qwen4-35b-a3b-sub=2x131072`.
+
+## Text adapters
+
+Use [`--lora`](../lora.md#text-adapters) to register a GGUF adapter. You can target the [trunk projections](../internal/models/qwen4-35b-a3b/README.md#text-adapters) and the language model head (`output.weight`) when it is separate from `token_embd.weight`. MTP and DFlash2 keep their original weights. The adapted model verifies their proposals.
 
 ## Thinking
 
@@ -60,7 +61,7 @@ efforts to `xhigh`.
 As of December 7, 2026, Q4 on Strix Halo, short chat answers (code, JSON,
 math, SQL and prose), tokens per second for all users together:
 
-| Users | Built-in MTP | DFlash2 |
+| Users | MTP | DFlash2 |
 | ---: | ---: | ---: |
 | 1 | 125 | 135 |
 | 2 | 157 | 171 |
@@ -72,5 +73,13 @@ document (30,000 tokens or more) and ask for a summary, MTP is about 15%
 faster. Gufo reads prompts at about 3,300 tokens per second (Q4).
 
 For how these numbers were measured, and comparisons with llama.cpp, see the
-[benchmarks](../internal/models/qwen4-35b-a3b/BENCHMARKS.md); for output
-quality, the [quality notes](../internal/models/qwen4-35b-a3b/QUALITY.md).
+[benchmarks](https://gufo.blog/benchmarks/qwen4-35b-a3b).
+
+## Quality
+
+As of December 6, 2026, Gufo's next-token predictions are closer to an F32 CPU
+reference than llama.cpp's (mean KL 0.0251 against 0.0410, same top token 94.9%
+of the time against 93.8%), and MTP's greedy output is byte-identical to AR.
+On a short tool prompt with thinking off, Gufo can start with prose where the
+reference starts a tool call. The [quality notes](../internal/models/qwen4-35b-a3b/QUALITY.md)
+have the evidence.

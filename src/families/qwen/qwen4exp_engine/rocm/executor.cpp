@@ -2,6 +2,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 #include "src/platform/os/module.hpp"
+#include "src/runtime/hip/arch.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -295,6 +296,7 @@ Session::~Session() {
   TrimRollback(0);
   (void)hipFree(rollback_table_);
   (void)hipFree(ring_allocation_);
+  (void)hipFree(screen_inputs_);
   for (auto& [key, exec] : graphs_) {
     (void)hipGraphExecDestroy(exec);
   }
@@ -564,6 +566,7 @@ void Session::Reset(bool reuse_scratch) {
   mtp_.position = 0;
   mtp_.residual_valid = false;
   mtp_.blocks = 0;
+  projection_epoch_ = 0;
   const Config& c = owner_->config();
   const auto zero = [&](void* pointer, std::size_t bytes) {
     const auto result = hipMemsetAsync(pointer, 0, bytes, owner_->stream());
@@ -695,6 +698,13 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
   }
+  int device;
+  hipDeviceProp_t properties;
+  e->halo_wave32_ = hipGetDevice(&device) == hipSuccess &&
+                    hipGetDeviceProperties(&properties, device) == hipSuccess &&
+                    properties.warpSize == 32 &&
+                    gufo::hip::IsStrixHalo(properties.gcnArchName);
+  e->halo_mtp_ = e->halo_wave32_ && e->speculative();
   if (!Check(PrepareW8A8GemmWave64(), "wide Q8 GEMM preparation", error_msg))
     return nullptr;
   // The first greedy verification otherwise resolves the shared argmax
@@ -855,6 +865,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       std::max(kVecBatch * score_stride,
                std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
   s.scores = f32(e->select_score_floats_ + kSelectScoreExtraFloats);
+  s.select_deep = nullptr;
+  if (c.compress_ratio != 0 &&
+      e->context_capacity_ / c.compress_ratio >= kSelectDeepMinBlocks)
+    s.select_deep = Alloc<std::uint8_t>(
+        a, SelectDeepScratchBytes(kSelectDeepRows), error_msg);
   s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
                         kAttnSplits * (c.head_dim + 2));
   s.attn_lists = Alloc<std::uint32_t>(
@@ -1011,6 +1026,19 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       e->verification_penalty_host_.reserve(e->verification_penalty_capacity_);
     }
   }
+  if (model.head_planar()) {
+    // Zeroed once; every screened head leaves the words zero again.
+    e->screen_scratch_ = Alloc<std::uint8_t>(
+        a, qwen4exp_mmq_q8_0p_screen_scratch_bytes(), error_msg);
+    e->screen_row_ = Alloc<float>(a, c.vocab_size, error_msg);
+    const std::size_t words = (std::size_t{c.vocab_size} + 31) / 32;
+    e->screen_mask_ = Alloc<unsigned>(a, words, error_msg);
+    void* host = nullptr;
+    if (!Check(e->host_allocations_.Allocate(&host, words * sizeof(unsigned)),
+               "pinned screen mask", error_msg))
+      return nullptr;
+    e->screen_mask_host_ = static_cast<unsigned*>(host);
+  }
   for (void* p : a) {
     if (p == nullptr) {
       return nullptr;
@@ -1041,6 +1069,31 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     e->default_stages_ = options.stages == nullptr ||
                          typeid(*options.stages) == typeid(fn::Stages);
     e->lazy_rollback_ = e->default_stages_;
+    if (e->halo_mtp_ && e->default_stages_ && model.has_mtp() &&
+        c.hidden_size == 2048 && c.vocab_size == 248320) {
+      // GreedyMtpPredictions handles at most seven drafts per call.
+      void* mapped = nullptr;
+      if (!Check(e->host_allocations_.Allocate(
+                     &e->greedy_host_, 7 * sizeof(ArgmaxCandidate),
+                     hipHostMallocMapped | hipHostMallocCoherent),
+                 "pinned greedy predictions", error_msg) ||
+          !Check(hipHostGetDevicePointer(&mapped, e->greedy_host_, 0),
+                 "mapped greedy predictions", error_msg))
+        return nullptr;
+      e->greedy_mapped_ = static_cast<ArgmaxCandidate*>(mapped);
+    }
+    if (e->halo_mtp_ && e->default_stages_ && model.has_mtp() &&
+        model.tp_world_size() == 1 && c.hidden_size == 2048 &&
+        c.hc_count == 4 && model.token_embd().type == GgmlType::kQ8_0 &&
+        !model.token_embd().format_state) {
+      const auto& fc = model.mtp().nextn_fc_embedding;
+      if (fc.type == GgmlType::kQ8_0 && !fc.format_state && fc.rows == hidden &&
+          fc.cols == hidden) {
+        e->mtp_embeddings_ = f32(e->mtp_embedding_ids_.size() * hidden);
+        if (!e->mtp_embeddings_)
+          return nullptr;
+      }
+    }
     e->stage_impl_.executor = e.get();
     const auto& layers = model.layers();
     e->stage_layers_.reserve(layers.size());
@@ -1440,12 +1493,26 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   // backs past the frontier. Pooled keys are regions backed whole, so
   // checkpoints share their pages like the K/V's.
   const SessionStateLayout layout = DeclareSessionState(mode, max_context);
+  if (layout.frontier_bytes) {
+    if (!Check(s->frontier_storage_.Allocate(
+                   &s->pinned_frontier_, layout.frontier_bytes,
+                   hipHostMallocMapped | hipHostMallocCoherent),
+               "pinned session logits", error_msg))
+      return nullptr;
+    if (layout.frontier_bytes > c.vocab_size * sizeof(float)) {
+      void* mapped = nullptr;
+      if (!Check(hipHostGetDevicePointer(&mapped, s->pinned_frontier_, 0),
+                 "mapped session logits", error_msg))
+        return nullptr;
+      s->mapped_frontier_ = static_cast<float*>(mapped);
+    }
+  }
   s->state_ = gufo::mem::SessionState::Create(layout.state, error_msg);
   if (!s->state_)
     return nullptr;
   const auto& state = *s->state_;
   s->account_ = state.account();
-  s->allocated_bytes_ = state.allocated_bytes();
+  s->allocated_bytes_ = state.allocated_bytes() + layout.frontier_bytes;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     const auto& ids = layout.layers[il];
     if (c.IsLinearLayer(il)) {
@@ -1513,18 +1580,31 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
   }
   const auto& output = model_->draft_source();
   const std::size_t row_bytes = model_->output_row_bytes();
+  // The tables hold Q8_0 rows: a planar head's rows convert back.
+  const bool planar = &output == &model_->output() && model_->head_planar();
   for (std::size_t i = 0; i < ids.size(); ++i) {
     if (ids[i] < 0 || static_cast<std::uint32_t>(ids[i]) >= output.rows) {
       AssignError(error_msg, "draft table token out of range");
       return false;
     }
+    auto* row = session.mtp_.draft_rows + (first + i) * row_bytes;
+    if (planar) {
+      if (qwen4exp_mmq_q8_0p_row_to_q8_0(
+              output.data, static_cast<int>(output.rows),
+              static_cast<int>(output.cols), ids[i], row, stream_) != 0) {
+        AssignError(error_msg, "draft table row failed");
+        return false;
+      }
+    } else if (!Check(hipMemcpyAsync(
+                          row,
+                          static_cast<const std::uint8_t*>(output.data) +
+                              static_cast<std::size_t>(ids[i]) * row_bytes,
+                          row_bytes, hipMemcpyDeviceToDevice, stream_),
+                      "draft table row", error_msg)) {
+      return false;
+    }
     // The ID goes by value, so no host buffer has to outlive the call.
-    if (!Check(hipMemcpyAsync(session.mtp_.draft_rows + (first + i) * row_bytes,
-                              static_cast<const std::uint8_t*>(output.data) +
-                                  static_cast<std::size_t>(ids[i]) * row_bytes,
-                              row_bytes, hipMemcpyDeviceToDevice, stream_),
-               "draft table row", error_msg) ||
-        !Check(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(
+    if (!Check(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(
                                      session.mtp_.draft_ids + first + i),
                                  ids[i], 1, stream_),
                "draft table id", error_msg))
@@ -1975,6 +2055,19 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   if (options_.text_lora)
     layout.lora_scratch = state.Fixed(hip::kLoraScratchBytes);
   if (mode == core::SessionMode::kSpeculative) {
+    if (halo_mtp_ && default_stages_ && has_mtp() &&
+        model_->tp_world_size() == 1 && c.hidden_size == 2048 &&
+        c.vocab_size == 248320) {
+      const auto& head = model_->output_q6k();
+      const bool direct = !head.empty() && head.cols == c.hidden_size &&
+                          head.rows == c.vocab_size &&
+                          !model_->output().format_state;
+      static_assert(kMaxFrontierRows == kVecBatch);
+      const auto rows =
+          std::min(direct ? std::min(kVecBatch, max_speculative()) : 1u,
+                   frontier_rows_cap_);
+      layout.frontier_bytes = rows * c.vocab_size * sizeof(float);
+    }
     // Wide copy verification keeps every verified trunk hidden row for the
     // draft catch-up (target_hidden); h is the draft block's own row.
     layout.mtp_target_hidden = state.Fixed(
@@ -2027,7 +2120,8 @@ std::size_t Executor::SessionBytes(core::SessionMode mode,
                                    std::uint32_t rollback_depth) const {
   const auto count = gufo::mem::DemandMapped() ? gufo::mem::StateBytes::kPages
                                                : gufo::mem::StateBytes::kSize;
-  return DeclareSessionState(mode, max_context).state.Bytes(count) +
+  const auto layout = DeclareSessionState(mode, max_context);
+  return layout.state.Bytes(count) + layout.frontier_bytes +
          RollbackBytes(rollback_depth);
 }
 

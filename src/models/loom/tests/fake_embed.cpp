@@ -44,6 +44,7 @@ struct loom_text_embed_t {
   char error[256]{};
 };
 struct loom_text_embed_request_t {
+  loom_text_embed_t* embed{nullptr};
   std::string body;
   bool logits{false};
   // The output reader's response so far and the bytes it released.
@@ -135,8 +136,8 @@ void loom_text_embed_logits_info(const loom_text_embed_t* e,
   i->width = e->logits ? fake::kWidth : 0;
   i->max_rows = static_cast<std::uint32_t>(e->rows.size());
 }
-int loom_text_embed_chat_prepare(loom_text_embed_t*, const char* body, size_t n,
-                                 int32_t* tokens, size_t capacity,
+int loom_text_embed_chat_prepare(loom_text_embed_t* e, const char* body,
+                                 size_t n, int32_t* tokens, size_t capacity,
                                  size_t* out_count,
                                  loom_text_embed_request_t** out_request) {
   const std::string text = Render(std::string(body, n));
@@ -147,6 +148,7 @@ int loom_text_embed_chat_prepare(loom_text_embed_t*, const char* body, size_t n,
   *out_count = tokens ? text.size() : 0;
   if (out_request) {
     auto* r = new loom_text_embed_request_t;
+    r->embed = e;
     r->body.assign(body, n);
     r->logits = r->body.find("\"logits\":true") != std::string::npos ||
                 r->body.find("\"logits\": true") != std::string::npos;
@@ -204,9 +206,26 @@ int loom_text_embed_output_close(loom_text_embed_request_t*, char*, size_t,
   *out_size = 0;
   return 0;
 }
-int loom_text_embed_output_tools(loom_text_embed_request_t*, int, char*, size_t,
-                                 size_t* out_size) {
+// The scripted parse: tools_json as the calls, or tools_error as the
+// package's parser rejecting the withheld text. Size queries as the library's.
+int loom_text_embed_output_tools(loom_text_embed_request_t* r, int, char* json,
+                                 size_t capacity, size_t* out_size) {
+  const auto& st = fake::state();
   *out_size = 0;
+  if (!st.tools_error.empty())
+    return Fail(r->embed, st.tools_error.c_str());
+  *out_size = st.tools_json.size();
+  if (st.tools_json.size() <= capacity)
+    std::memcpy(json, st.tools_json.data(), st.tools_json.size());
+  return 0;
+}
+int loom_text_embed_output_withheld(loom_text_embed_request_t* r, char* out,
+                                    size_t capacity, size_t* out_size) {
+  const std::string_view withheld =
+      std::string_view(r->response).substr(r->released);
+  *out_size = withheld.size();
+  if (out && withheld.size() <= capacity)
+    std::memcpy(out, withheld.data(), withheld.size());
   return 0;
 }
 int loom_text_embed_tokenize(loom_text_embed_t*, const char* text, size_t n,
@@ -292,6 +311,7 @@ int loom_text_embed_row_bind(loom_text_embed_t* e, uint32_t row,
   if (r.flag != request->logits)
     r.valid = false;
   r.flag = request->logits;
+  fake::state().bound_body = request->body;
   return 0;
 }
 void loom_text_embed_row_end(loom_text_embed_t* e, uint32_t row) {
@@ -319,6 +339,8 @@ int loom_text_embed_row_prefill(loom_text_embed_t* e, uint32_t row,
 int loom_text_embed_row_decode(loom_text_embed_t* e, uint32_t row) {
   if (!fake::state().decode_error.empty())
     return Fail(e, fake::state().decode_error.c_str());
+  if (fake::state().on_decode)
+    fake::state().on_decode();
   const int token = e->rows[row].pending;
   const std::uint32_t rows[1] = {row};
   const int32_t tokens[1] = {token};
@@ -448,8 +470,12 @@ int loom_text_embed_query_gpu(loom_text_embed_gpu_t* gpu, char*, size_t) {
   return 0;
 }
 int loom_text_embed_row_pin(loom_text_embed_t*, uint32_t,
-                            loom_text_embed_checkpoint_t**) {
-  return 1;
+                            loom_text_embed_checkpoint_t** checkpoint) {
+  if (!fake::state().pinnable)
+    return 1;
+  *checkpoint = reinterpret_cast<loom_text_embed_checkpoint_t*>(
+      std::uintptr_t{0x10} + fake::state().pins++);
+  return 0;
 }
 int loom_text_embed_row_restore(loom_text_embed_t*, uint32_t,
                                 const loom_text_embed_checkpoint_t*, int*) {

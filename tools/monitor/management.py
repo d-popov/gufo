@@ -32,6 +32,7 @@ _MAX_JOBS = 32
 _CANCEL_GRACE = 1.0
 _POLL_INTERVAL = 0.1
 _RELOAD_TIMEOUT = 15.0
+_PODMAN_TIMEOUT = 15.0
 _SCAN_TTL = 30.0
 
 
@@ -264,14 +265,24 @@ class Management:
         with self._lock:
             self._found, self._scanned, self._scanning = found, time.monotonic(), False
 
+    def _containers(self):
+        """Names of the profile containers that exist; empty when podman does not answer in time."""
+        try:
+            code, out, _ = _query(serving.containers_command(self._runtime))
+        except (OSError, RuntimeError):
+            return set()
+        return set(out.decode("utf-8", errors="replace").split()) if code == 0 else set()
+
     def status(self):
         with self._lock:
             jobs = [job.snapshot() for job in self._jobs]
             profiles = list(self._profiles.values())
         states = self._profile_states()
+        containers = self._containers()
         models, error = self._catalog()
         files, directories = self._scan()
         state = {"profiles": [{**profile, "unit": serving.unit_name(profile), "state": states[profile["id"]],
+                               "container": serving.container_name(profile) in containers,
                                "ports": serving.ports(profile), "log": serving.log_path(profile, self._runtime),
                                "command": serving.command_text(profile, self._runtime)}
                               for profile in profiles],
@@ -361,13 +372,8 @@ class Management:
         if code:
             raise RuntimeError(f"systemctl daemon-reload exited with code {code}: {error}")
 
-    def _prepare(self, job, target):
-        """Check the profile's files and write its unit before anything running is stopped."""
-        profile = self._profile(target)
-        if profile["disabled_reason"]:
-            raise RuntimeError(f"{target} is disabled: {profile['disabled_reason']}")
+    def _write_unit(self, job, profile):
         try:
-            serving.validate_profile(profile, self._runtime)
             changed = serving.write_unit(profile, self._runtime)
         except serving.ProfileError as error:
             raise RuntimeError(str(error)) from error
@@ -375,39 +381,67 @@ class Management:
             self._output(job, f"Updated {serving.unit_name(profile)}\n".encode())
             self._reload()
 
+    def _prepare(self, job, target):
+        """Check the profile's files and write its unit before anything running is stopped."""
+        profile = self._profile(target)
+        if profile["disabled_reason"]:
+            raise RuntimeError(f"{target} is disabled: {profile['disabled_reason']}")
+        try:
+            serving.validate_profile(profile, self._runtime)
+        except serving.ProfileError as error:
+            raise RuntimeError(str(error)) from error
+        self._write_unit(job, profile)
+
+    def _stop(self, job, name):
+        """Stop the unit, then remove the container, which lives outside its cgroup: an older unit,
+        a stop that timed out or a unit that is already stopped leaves it running."""
+        profile = self._profile(name)
+        container = serving.container_name(profile)
+        try:
+            self._unit_action(job, "stop", name)
+        finally:  # a failed or timed-out stop is exactly when the container survives
+            code, _, error = _query(serving.remove_command(profile, self._runtime), timeout=_PODMAN_TIMEOUT)
+            if code:
+                raise RuntimeError(f"podman rm {container} exited with code {code}: {error}")
+            code, _, error = _query(serving.exists_command(profile, self._runtime), timeout=_PODMAN_TIMEOUT)
+            if code == 0:
+                raise RuntimeError(f"container {container} still exists after stopping {name}")
+            if code != 1:
+                raise RuntimeError(f"podman container exists {container} exited with code {code}: {error}")
+
     def _serve(self, job):
         target = job.target
+        if job.action == "stop":  # any state: a crash-looping or still-loading profile must stop too
+            self._stop(job, target)
+            state = self._profile_states()[target]
+            if state not in ("inactive", "failed"):
+                raise RuntimeError(f"{target} is {state} after stop; expected inactive")
+            return
         states = self._profile_states()
         conflicts = self._conflicts(target)
-        required = (target,) if job.action == "stop" else (target, *conflicts)
-        for profile in required:
+        for profile in (target, *conflicts):
             if states[profile] not in _STEADY_STATES:
                 raise RuntimeError(f"{profile} is {states[profile]}; cannot {job.action} {target}")
-        starting = job.action in ("start", "restart")
-        if starting:
-            self._prepare(job, target)
-            others = [name for name in conflicts if states[name] == "active"]
-            for name in others:
-                self._unit_action(job, "stop", name)
-            if others:
-                for name, state in self._profile_states().items():
-                    if (name in conflicts and state not in ("inactive", "failed")) or (
-                            name == target and state not in _STEADY_STATES):
-                        raise RuntimeError(f"{name} is {state}; cannot {job.action} {target}")
-            if job.action == "restart" and states[target] == "active":
-                self._unit_action(job, "stop", target)
-            if states[target] == "failed":  # a unit that hit its start limit refuses to start until reset
-                self._unit_action(job, "reset-failed", target)
-        self._unit_action(job, "start" if starting else "stop", target)
+        self._prepare(job, target)
+        others = [name for name in conflicts if states[name] == "active"]
+        for name in others:
+            self._stop(job, name)
+        if others:
+            for name, state in self._profile_states().items():
+                if (name in conflicts and state not in ("inactive", "failed")) or (
+                        name == target and state not in _STEADY_STATES):
+                    raise RuntimeError(f"{name} is {state}; cannot {job.action} {target}")
+        if job.action == "restart" and states[target] == "active":
+            self._stop(job, target)
+        if states[target] == "failed":  # a unit that hit its start limit refuses to start until reset
+            self._unit_action(job, "reset-failed", target)
+        self._unit_action(job, "start", target)
         states = self._profile_states()
-        state = states[target]
-        expected = "active" if starting else "inactive"
-        if state != expected:
-            raise RuntimeError(f"{target} is {state} after {job.action}; expected {expected}")
-        if starting:
-            for name in conflicts:
-                if states[name] not in ("inactive", "failed"):
-                    raise RuntimeError(f"{name} is {states[name]} after starting {target}")
+        if states[target] != "active":
+            raise RuntimeError(f"{target} is {states[target]} after {job.action}; expected active")
+        for name in conflicts:
+            if states[name] not in ("inactive", "failed"):
+                raise RuntimeError(f"{name} is {states[name]} after starting {target}")
 
     def save_profile(self, raw):
         """Validate and store a profile, then write its unit. Takes effect at the next start."""
