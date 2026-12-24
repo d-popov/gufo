@@ -1629,7 +1629,7 @@ void HttpServer::register_routes() {
   add("GET", "/v1/admin/sessions", AdminSessions);
   // ---- gufo, experimental (--cache-events) ----
   if (auto log = cache::CheckpointEventLog::Active())
-    AddCacheEventRoutes(*this, std::move(log));
+    AddCacheEventRoutes(*this, std::move(log), options_.max_connections);
 
   // ---- sdapi ----
   add("POST", "/sdapi/v1/txt2img", NotImplemented);
@@ -1720,6 +1720,10 @@ bool HttpServer::start(std::string* error) {
     config.liveness = liveness;
     config.liveness_context = this;
   }
+  config.write_stall_timeout_ms =
+      options_.write_stall_timeout.count() > 0
+          ? static_cast<std::uint64_t>(options_.write_stall_timeout.count())
+          : 0;
 
   std::string err_msg;
   server_ = gufo_http_server_start(&config, on_error, &err_msg);

@@ -54,8 +54,9 @@
     "caps": {
       "src/families/qwen/qwen4exp_mmq/mmq.hpp": 4326,
       "src/runtime/constraint/json_constraint.cpp": 3080,
-      "src/serving/text/component_text_cache.cpp": 4713,
-      "src/serving/text/text_generation_scheduler.cpp": 3657
+      "src/serving/text/component_text_cache.cpp": 4721,
+      "src/serving/text/text_generation_scheduler.cpp": 3658,
+      "tests/families/qwen/qwen4exp/text_lora_test.cpp": 3340
     }
   }
 }

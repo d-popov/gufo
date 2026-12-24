@@ -272,7 +272,7 @@
             ];
             files = [
               "src/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json"
-              "tests/fixtures/minimax_h3/quality-contract-v1.json"
+              "src/models/minimax_h3/tests/fixtures/quality-contract-v1.json"
               "tests/tools/h3_cache_control_test.py"
               "tests/tools/h3_denoiser_golden_test.py"
               "tests/tools/h3_latent_quality_test.py"
@@ -541,7 +541,9 @@
               pkgsSys.pkg-config
               # Registry installs in the extension module CLI test.
               pkgsSys.git
-              (pkgsSys.python3.withPackages (ps: [ ps.jsonschema ps.numpy ]))
+              # httpx and openai: functional_harness_test imports the
+              # functional suites' client modules.
+              (pkgsSys.python3.withPackages (ps: [ ps.httpx ps.jsonschema ps.numpy ps.openai ]))
               gufoPackages.${system}.icu
               pkgsSys.libwebp
               pkgsSys.libopus
@@ -944,7 +946,7 @@
               pkgs.${system}.sqlite
               # The test presets diff Gufo's hashes against OpenSSL.
               pkgs.${system}.openssl
-              # Headers for platform_rdma_abi_test, so check-pr compares the
+              # Headers for platform_rdma_abi_test, so the CPU suite compares the
               # RDMA leaf's verbs ABI here too instead of skipping.
               pkgs.${system}.rdma-core
               # Debugging and repository work. The test presets build
