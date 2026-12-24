@@ -58,13 +58,21 @@ if(TARGET muse_glimmer_kernels_test)
 endif()
 
 # Run by hand against the real weights (docs/internal/models/muse-glimmer-1.5/
-# QUALITY.md); not a CTest test.
+# QUALITY.md and BENCHMARKS.md); not CTest tests.
 gufo_extension_target(
   NAME muse_glimmer_oracle
   SOURCES
     tests/oracle/glimmer_oracle.cpp
   LINK_LIBRARIES
     gufo_muse_glimmer_hip
+)
+gufo_extension_target(
+  NAME muse_glimmer_bench
+  SOURCES
+    tests/bench/glimmer_bench.cpp
+  LINK_LIBRARIES
+    gufo_muse_glimmer_hip
+    gufo_inkling_text
 )
 
 gufo_extension_target(

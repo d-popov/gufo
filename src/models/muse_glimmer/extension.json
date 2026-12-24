@@ -32,6 +32,13 @@
       ],
       "role": "test"
     },
+    "muse_glimmer_bench": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
     "muse_glimmer_probe_test": {
       "requires": [
         "testing"
