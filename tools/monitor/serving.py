@@ -418,7 +418,9 @@ def run_command(profile, runtime):
             # llama.cpp loads its ggml libraries from beside the executable.
             path = runtime["llama_binaries"][companion["binary"]]
             libraries = f"{os.path.dirname(path)}:{rocm}/lib:{rocm}/lib/rocm_sysdeps/lib:{rocm}/lib/llvm/lib"
-            follower = "exec " + shlex.join(["env", f"LD_LIBRARY_PATH={libraries}", path,
+            # llama.cpp's ROCm default opens 5 compute queues. Beside Gufo that exceeds the GPU's 8, and
+            # the scheduler then rotates them endlessly: 100% busy at full clock while both are idle.
+            follower = "exec " + shlex.join(["env", f"LD_LIBRARY_PATH={libraries}", "GPU_MAX_HW_QUEUES=1", path,
                                              *_llama_args(companion, runtime)])
         else:
             follower = "exec " + shlex.join([runtime["binaries"][companion["binary"]],

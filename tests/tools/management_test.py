@@ -370,7 +370,7 @@ class ManagementTest(unittest.TestCase):
         self.assertIn(f"-v {directory}:{directory}:ro", unit)
         # Two sessions share one pool of 2 x 80K, under the owner-only key file.
         self.assertIn(f"exec env LD_LIBRARY_PATH={directory}:", unit)
-        self.assertIn(f"{llama} -m {self.models / 'fresh.gguf'} --host 0.0.0.0 --port 1238 -c 163840 -np 2 "
+        self.assertIn(f"GPU_MAX_HW_QUEUES=1 {llama} -m {self.models / 'fresh.gguf'} --host 0.0.0.0 --port 1238 -c 163840 -np 2 "
                       "--kv-unified -ngl 999 -fa on --alias glimmer-1.5 --api-key-file "
                       f"{self.runtime['keys_dir']}/llama_api_keys --temp 1.0 --top-k 64", unit)
         self.assertIn(f"{self.runtime['binaries']['local']} serve --host 0.0.0.0 --port 1234", unit)  # the primary
