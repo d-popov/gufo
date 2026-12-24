@@ -2,8 +2,9 @@
 
 Strix Halo (gfx1151), Unsloth `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` revision
 `1491ead8`, llama.cpp `b13171` (Unsloth source commit `7e35f98`), December 19,
-2026. Gufo has no Glimmer runner yet; this page records the llama.cpp
-reference that its parity checks will compare against.
+2026. Gufo has a single-session HIP forward pass for Glimmer but no provider
+yet. This page records the llama.cpp reference and how to compare the Gufo
+engine with it; the Gufo parity run against the real weights is pending.
 
 ## Reference dumps
 
@@ -41,6 +42,43 @@ hold its logits at the reference's top-64 ids (`--ref`); the comparator
 refuses a dump without them unless both have the same ids at every position.
 Position ranges default to 0–511, 512–2,047, 2,048–4,095 and 4,096 onward,
 which cross the 2,048-token sliding window.
+
+## Gufo engine dumps
+
+`muse_glimmer_oracle` (`src/models/muse_glimmer/tests/oracle/glimmer_oracle.cpp`)
+teacher-forces the same `ids.bin` through the HIP engine and writes the same
+two formats, so `glimmer_compare_dumps.py` reads both. Without `--single` it
+runs `Engine::Forward` in 512-token passes (the prefill path); with
+`--single` it runs one `Engine::Decode` per token (the decode path). Its
+tensor names are llama.cpp's graph names: `embd_norm`, `result_norm` and, per
+layer, `attn_norm`, `attn_out`, `attn_gate_proj`, `attn_gated`, `attn_o_proj`,
+`attn_post_norm`, `ffn_inp`, `ffn_norm`, `ffn_out`, `ffn_post_norm` and
+`l_out`. llama.cpp's dumper captures only 2-D tensors; all of these are.
+
+It needs about 15.0 GiB of free GPU memory: 14.60 GiB of weights, 0.21 GiB of
+pass activations at `--ubatch 512` and about 0.16 GiB of K/V for 4,624
+positions. Run one model-loading process at a time.
+
+```sh
+cmake --build --preset gpu-test --target muse_glimmer_oracle
+O=build/gpu-test/extensions/build/muse_glimmer/build/muse_glimmer_oracle
+$O --model GGUF --ids ids.bin --out gufo-prefill.bin --ref ref.bin \
+  --tensors-out gufo-prefill-tensors.bin --layers 0,3,12,25,38,51
+$O --model GGUF --ids ids.bin --out gufo-decode.bin --ref ref.bin --single \
+  --tensors-out gufo-decode-tensors.bin --layers 0,3,12,25,38,51
+for path in prefill decode; do
+  python3 src/models/muse_glimmer/tests/oracle/glimmer_compare_dumps.py \
+    logits ref.bin gufo-$path.bin
+  python3 src/models/muse_glimmer/tests/oracle/glimmer_compare_dumps.py \
+    tensors ref-tensors.bin gufo-$path-tensors.bin
+done
+```
+
+`ref.bin` and `ref-tensors.bin` are the CPU reference dumps above (4,608
+positions). The new operators (adjacent-pair RoPE, the K/V ring store,
+windowed and full attention, the sigmoid gate and the soft cap) match their
+CPU references on synthetic data in `muse_glimmer.kernels`, including passes
+that wrap the 2,112-row ring past 2,048 positions.
 
 ## CPU reference against llama.cpp ROCm
 
