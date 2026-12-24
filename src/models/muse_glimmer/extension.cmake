@@ -1,14 +1,15 @@
 # Muse Glimmer 1.5 model library.
 
-# Host-only: configuration, weight table and probe. No HIP, so the probe and
-# its tests run on machines without a GPU. No provider is registered until the
-# runner exists.
+# Host-only: configuration, weight table, probe, text front-end and the CPU
+# references of the HIP operators. No HIP, so the probe and its tests run on
+# machines without a GPU. No provider is registered until the runner exists.
 gufo_extension_target(
   NAME gufo_muse_glimmer
   SOURCES
     glimmer_config.cpp
     glimmer_weights.cpp
     glimmer_probe.cpp
+    glimmer_reference.cpp
     text/glimmer_chat_template.cpp
     text/glimmer_python_json.cpp
     text/glimmer_request.cpp
@@ -20,6 +21,51 @@ gufo_extension_target(
 if(TARGET gufo_muse_glimmer)
   target_include_directories(gufo_muse_glimmer PUBLIC ${PROJECT_SOURCE_DIR})
 endif()
+
+# HIP: the single-session forward pass (no provider yet), its operators, the
+# synthetic kernel test and the llama.cpp comparison oracle.
+gufo_extension_target(
+  NAME gufo_muse_glimmer_hip
+  SOURCES
+    glimmer_engine.cpp
+  LINK_LIBRARIES
+    gufo_muse_glimmer
+    gufo_core
+    gufo_ext_hip
+    gufo_qwen_kernels
+    hip::host
+)
+if(TARGET gufo_muse_glimmer_hip)
+  gufo_extension_hip_sources(gufo_muse_glimmer_hip
+    SOURCES
+      hip/glimmer_kernels.hip
+  )
+  target_include_directories(gufo_muse_glimmer_hip PUBLIC ${PROJECT_SOURCE_DIR})
+endif()
+
+gufo_extension_target(
+  NAME muse_glimmer_kernels_test
+  SOURCES
+    tests/hip/glimmer_kernels_test.cpp
+  LINK_LIBRARIES
+    gufo_muse_glimmer_hip
+    hip::host
+)
+if(TARGET muse_glimmer_kernels_test)
+  add_test(NAME muse_glimmer.kernels COMMAND muse_glimmer_kernels_test)
+  set_tests_properties(muse_glimmer.kernels PROPERTIES
+    LABELS "gpu;hip;rdna35;muse-glimmer")
+endif()
+
+# Run by hand against the real weights (docs/internal/models/muse-glimmer-1.5/
+# QUALITY.md); not a CTest test.
+gufo_extension_target(
+  NAME muse_glimmer_oracle
+  SOURCES
+    tests/oracle/glimmer_oracle.cpp
+  LINK_LIBRARIES
+    gufo_muse_glimmer_hip
+)
 
 gufo_extension_target(
   NAME muse_glimmer_probe_test

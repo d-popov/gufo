@@ -13,6 +13,25 @@
     "gufo_muse_glimmer": {
       "requires": []
     },
+    "gufo_muse_glimmer_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "muse_glimmer_kernels_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "muse_glimmer_oracle": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
     "muse_glimmer_probe_test": {
       "requires": [
         "testing"
@@ -45,6 +64,7 @@
       "**/*.cpp",
       "**/*.h",
       "**/*.hpp",
+      "**/*.hip",
       "extension.*"
     ],
     "exclude": [
