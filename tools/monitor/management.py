@@ -351,6 +351,27 @@ class Management:
             return [port for profile in self._profiles.values() if profile["kind"] == "llm"
                     for port in serving.ports(profile)]
 
+    def active_companion(self):
+        """Where the running profile's companion listens and what serves it (`gufo serve llm` or
+        llama.cpp), or None when no running profile has one. A starting profile counts too: its
+        companion may still be loading. Profiles that share a port cannot run together, so at most
+        one such companion runs."""
+        states = self._profile_states()
+        with self._lock:
+            profiles = list(self._profiles.values())
+        running = [profile for profile in profiles if profile["kind"] == "llm" and profile["companion"]
+                   and states.get(profile["id"]) in ("active", "activating", "reloading")]
+        if not running:
+            return None
+        profile = min(running, key=lambda item: states[item["id"]] != "active")
+        companion = profile["companion"]
+        target = {"profile": profile["id"], "label": profile["label"], "port": companion["port"]}
+        if not serving.is_llama(companion, self._runtime):
+            return {**target, "server": "gufo"}
+        row = companion["session_classes"][0]
+        return {**target, "server": "llama.cpp", "alias": row["name"], "sessions": row["count"],
+                "context": row["context"], "key_file": os.path.join(self._runtime["keys_dir"], serving.LLAMA_KEYS)}
+
     def _conflicts(self, target):
         """Other profiles that publish a port the target needs; they cannot run together."""
         with self._lock:

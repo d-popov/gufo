@@ -6,6 +6,8 @@ One background thread polls Gufo (/ready, /metrics, /slots; /v1/models and
 tails Gufo's log for completed requests. Browsers read the shared state from
 GET /api/state (snapshot with history) and GET /api/stream (Server-Sent
 Events, one event per poll), so any number of browsers cost one set of polls.
+With a management config, a thread of its own polls the running serving profile's
+companion (Gufo or llama.cpp), so a slow or absent companion never delays Gufo's poll.
 Hourly sums of requests, image work and GPU samples persist in --stats-file for the
 last 24 h / 7 days tile (GET /api/stats/long).
 
@@ -1145,6 +1147,7 @@ class Monitor:
         self.peak_tps: dict[str, float | None] = {"prefill": None, "decode": None}
         self._peaks_seeded = False
         self.solo_rates = SlotRates()  # the lone session's rates, apart from slot_rates
+        self.companion: Companion | None = None  # the running profile's llama.cpp server
 
     # -- polling
 
@@ -1384,6 +1387,7 @@ class Monitor:
             "log_totals": self.log_totals,
             "key_usage": self.key_usage,
             "key_reload": self.key_reload,
+            "companion": self.companion.view() if self.companion is not None else None,
         }
 
     def _publish(self):
@@ -1462,6 +1466,228 @@ def _slot_view(slot: dict, rates: tuple[float, float]) -> dict:
         "remaining": first.get("n_remain"),
         "decode_tps": rates[0] if processing else 0.0,
         "prefill_tps": rates[1] if processing else 0.0,
+    }
+
+
+# --------------------------------------------------------------------------- companion
+
+class _NoTelemetry:
+    """A companion shares the primary's GPU and host, which the primary's poll reads."""
+
+    def read(self) -> dict:
+        return {}
+
+
+class Companion:
+    """The second model server a serving profile runs beside Gufo (its `companion`), polled on
+    a thread of its own: a companion that is down or slow never holds up Gufo's poll, and each
+    tick carries its latest view. `target()` names what to poll: the running profile's
+    companion (Management.active_companion) or None.
+
+    A `gufo serve llm` companion answers the same routes as the primary and checks the same
+    key file, so it is polled exactly like the primary, by a Monitor of its own, with the
+    monitor's Gufo key; its view carries Gufo's own status, models, props and sessions.
+
+    llama-server answers /health to anyone and its other routes only to a key of its
+    --api-key-file, keys_dir/llama_api_keys. llama.cpp keys all have full access, so a key of
+    the monitor's own would grant no less; it uses that file's first key, read on each poll so
+    a rotation is followed, and never sent to browsers or logged. Only counts leave this
+    class: /slots carries prompts and generated text when llama-server runs with
+    LLAMA_SERVER_SLOTS_DEBUG, and none of that is copied."""
+
+    def __init__(self, target, gufo_key: str | None = None, poll_s: float = 1.0,
+                 info_every_s: float = 30.0, target_every_s: float = 10.0, timeout: float = 1.5):
+        self.target_source = target
+        self.gufo_key = gufo_key
+        self.poll_s = poll_s
+        self.info_every_s = info_every_s
+        self.target_every_s = target_every_s
+        self.timeout = timeout
+        self.rates = SlotRates()
+        self._lock = threading.Lock()
+        self._view: dict | None = None
+        self._target: dict | None = None
+        self._target_t = -math.inf
+        self._gufo: Monitor | None = None
+        self._info: dict = {}
+        self._info_t = -math.inf
+        self._metrics = True  # False once llama-server says it runs without --metrics
+
+    def view(self) -> dict | None:
+        with self._lock:
+            return self._view
+
+    def poll_once(self, t: float | None = None):
+        live = t is None
+        t = time.time() if live else t
+        clock = time.monotonic() if live else t
+        if clock - self._target_t >= self.target_every_s:
+            target = self.target_source()
+            self._target_t = clock
+            if target != self._target:
+                self._target, self._info, self._info_t, self._metrics = target, {}, -math.inf, True
+                self.rates.reset()
+                self._gufo = None if target is None or target["server"] != "gufo" else Monitor(
+                    GufoClient(f"http://127.0.0.1:{target['port']}", self.gufo_key, self.timeout),
+                    _NoTelemetry(), poll_s=self.poll_s, history_s=2 * self.poll_s,
+                    info_every_s=self.info_every_s)
+        target = self._target
+        if target is None:
+            view = None
+        elif self._gufo is not None:
+            view = self._poll_gufo(target, t, live)
+        else:
+            view = self._poll_llama(target, t, clock, live)
+        with self._lock:
+            self._view = view
+
+    def _poll_gufo(self, target: dict, t: float, live: bool) -> dict:
+        monitor = self._gufo
+        monitor.poll_once(None if live else t)
+        with monitor.cond:
+            status = monitor.status
+            ready = status["state"] == "ready"
+            return {"server": "gufo", "profile": target["profile"], "label": target["label"],
+                    "port": target["port"], "state": status["state"], "detail": status["detail"],
+                    "model": " · ".join(m["id"] for m in monitor.models) or status["model"],
+                    "models": monitor.models, "props": monitor.props,
+                    "queued": monitor.sample.get("queued") if ready else None,
+                    "slots": monitor.slots if ready else None, "t": t}
+
+    def _poll_llama(self, target: dict, t: float, clock: float, live: bool) -> dict:
+        port = target["port"]
+        view = {"server": "llama.cpp", "profile": target["profile"], "label": target["label"],
+                "port": port, "model": self._info.get("model") or target["alias"],
+                "sessions": target["sessions"], "context": target["context"],
+                "state": "down", "detail": "", "build": self._info.get("build"),
+                "total_slots": self._info.get("total_slots"), "n_ctx": self._info.get("n_ctx"),
+                "queued": None, "slots": None, "t": t}
+        base = f"http://127.0.0.1:{port}"
+        try:
+            status, body = GufoClient(base, None, self.timeout).get("/health", limit=64 << 10)
+        except OSError as error:
+            self.rates.reset()
+            view["detail"] = f"no answer on port {port}: {_short_error(error)}"
+            return view
+        if status != 200:
+            self.rates.reset()
+            try:
+                message = json.loads(body).get("error", {}).get("message", "")
+            except (ValueError, AttributeError):
+                message = ""
+            if status == 503 and "loading" in str(message).lower():
+                view.update(state="loading", detail="loading model")
+            else:
+                view["detail"] = f"/health answered HTTP {status}"
+            return view
+        view["state"] = "ready"
+        key = self._key(target["key_file"])
+        if key is None:
+            view["detail"] = f"cannot read a key from {target['key_file']}"
+            return view
+        client = GufoClient(base, key, self.timeout)
+        try:
+            status, body = client.get("/slots")
+            if status == 401:
+                view["detail"] = f"llama.cpp rejected the key in {target['key_file']}"
+                return view
+            if status == 200 and clock - self._info_t >= self.info_every_s:
+                self._poll_info(client)
+                self._info_t = clock
+                view.update(model=self._info.get("model") or target["alias"],
+                            build=self._info.get("build"),
+                            total_slots=self._info.get("total_slots"), n_ctx=self._info.get("n_ctx"))
+            if self._metrics:
+                view["queued"] = self._poll_queued(client)
+        except OSError as error:
+            self.rates.reset()
+            view["detail"] = f"/slots: {_short_error(error)}"
+            return view
+        if status != 200:
+            view["detail"] = ("llama.cpp runs without /slots (--no-slots)" if status == 501
+                              else f"/slots answered HTTP {status}")
+            return view
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = None
+        slots = [s for s in data if isinstance(s, dict)] if isinstance(data, list) else []
+        rates = self.rates.update(slots, time.time() if live else t)
+        view["slots"] = [_companion_slot(slot, rates.get((None, slot.get("id")), (0.0, 0.0)))
+                         for slot in slots]
+        return view
+
+    @staticmethod
+    def _key(path: str) -> str | None:
+        """The first key of the file llama-server reads, one key per line."""
+        try:
+            text = Path(path).read_text()
+        except (OSError, UnicodeDecodeError):
+            return None
+        return next((line.strip() for line in text.splitlines() if line.strip()), None)
+
+    def _poll_info(self, client: GufoClient):
+        info = {}
+        listing = client.get_json("/v1/models")
+        if isinstance(listing, dict) and isinstance(listing.get("data"), list):
+            ids = [m["id"] for m in listing["data"] if isinstance(m, dict) and isinstance(m.get("id"), str)]
+            info["model"] = ids[0] if ids else None
+        props = client.get_json("/props")
+        if isinstance(props, dict):
+            settings = props.get("default_generation_settings")
+            info.update(build=props.get("build_info"), total_slots=props.get("total_slots"),
+                        n_ctx=settings.get("n_ctx") if isinstance(settings, dict) else None)
+        self._info = info
+        self._metrics = True  # asked again: the server may have been restarted with --metrics
+
+    def _poll_queued(self, client: GufoClient) -> float | None:
+        """Requests waiting for a free session; /metrics answers only with --metrics."""
+        status, body = client.get("/metrics")
+        if status == 501:
+            self._metrics = False
+        if status != 200:
+            return None
+        return parse_prometheus(body.decode("utf-8", "replace")).get("llamacpp:requests_deferred")
+
+    def run(self, stop: threading.Event):
+        next_t = time.monotonic()
+        while not stop.is_set():
+            try:
+                self.poll_once()
+            except Exception as error:  # keep polling; one bad response must not stop the monitor
+                print(f"gufo-monitor: companion poll failed: {_short_error(error)}", file=sys.stderr)
+            next_t += self.poll_s
+            delay = next_t - time.monotonic()
+            if delay < 0:
+                next_t = time.monotonic()
+                delay = 0
+            stop.wait(delay)
+
+
+def _companion_slot(slot: dict, rates: tuple[float | None, float]) -> dict:
+    """One llama.cpp session, counts only. A session that never ran a request reports none,
+    and an idle one those of its last request. n_prompt_tokens is every token the session
+    holds (prompt and generated so far); the prompt's own length is not reported, so its
+    progress is the tokens read so far: from cache plus processed."""
+    processing = bool(slot.get("is_processing"))
+    ran = "id_task" in slot
+
+    def count(value):
+        return int(value) if ran and isinstance(value, (int, float)) and value >= 0 else None
+
+    tokens = slot.get("next_token")
+    first = tokens[0] if isinstance(tokens, list) and tokens and isinstance(tokens[0], dict) else {}
+    return {
+        "id": slot.get("id"),
+        "n_ctx": slot.get("n_ctx"),
+        "processing": processing,
+        "used_tokens": count(slot.get("n_prompt_tokens")),
+        "cached_tokens": count(slot.get("n_prompt_tokens_cache")),
+        "processed_tokens": count(slot.get("n_prompt_tokens_processed")),
+        "decoded_tokens": count(first.get("n_decoded")),
+        "remaining": count(first.get("n_remain")),  # -1: no limit
+        "decode_tps": rates[0] if processing else None,
+        "prefill_tps": rates[1] if processing else None,
     }
 
 
@@ -3972,6 +4198,8 @@ def main(argv=None) -> int:
         except (OSError, ValueError, module.ManagementError) as error:
             print(f"gufo-monitor: {args.management_config}: {error}", file=sys.stderr)
             return 2
+        # The running profile's companion, Gufo or llama.cpp, shows beside Gufo on the monitor page.
+        monitor.companion = Companion(manager.active_companion, api_key, poll_s=args.poll)
     server = Server((args.bind, args.port), monitor, admin, args.secure_cookie, keys, service,
                     chat_key, args.chat_model, chat_store, library, voice, shares, manager)
     server.public_url = settings.get("GUFO_PUBLIC_URL")
@@ -3992,6 +4220,9 @@ def main(argv=None) -> int:
             return 2
     threads = [threading.Thread(target=monitor.run, args=(server.stop,), daemon=True,
                                 name="poll")]
+    if monitor.companion is not None:
+        threads.append(threading.Thread(target=monitor.companion.run, args=(server.stop,),
+                                        daemon=True, name="companion-poll"))
     if args.log_source != "none":
         tail = LogTail(args.log_source, monitor, args.show_clients, args.log_utc,
                        args.log_since)

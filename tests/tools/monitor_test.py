@@ -2682,5 +2682,230 @@ class AdminKeyLineTest(unittest.TestCase):
 
 
 
+LLAMA_KEY = "llama-owner-key-do-not-leak-91c2"
+
+
+class FakeLlama(http.server.BaseHTTPRequestHandler):
+    """llama-server b13171 stand-in: /health is open, the rest needs LLAMA_KEY; /metrics is off
+    (no --metrics). Slot 0 generates, slot 1 never ran a request; with LLAMA_SERVER_SLOTS_DEBUG
+    the real server adds the prompt and generated text, as here."""
+
+    health = 200
+    delay = 0.0
+    decoded = 0
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        time.sleep(self.delay)
+        if self.path in ("/health", "/v1/health"):
+            if self.health == 503:
+                return self._reply(503, {"error": {"code": 503, "message": "Loading model",
+                                                   "type": "unavailable_error"}})
+            return self._reply(200, {"status": "ok"})
+        if self.headers.get("Authorization") != "Bearer " + LLAMA_KEY:
+            return self._reply(401, {"error": {"message": "Invalid API Key", "type": "authentication_error",
+                                               "code": 401}})
+        if self.path == "/v1/models":
+            return self._reply(200, {"object": "list", "data": [{"id": "glimmer-1.5", "owned_by": "llamacpp"}]})
+        if self.path == "/props":
+            return self._reply(200, {"default_generation_settings": {"n_ctx": 163840}, "total_slots": 2,
+                                     "model_alias": "glimmer-1.5", "build_info": "b13171-7e35f9827",
+                                     "chat_template": "{{ secret template }}"})
+        if self.path == "/slots":
+            return self._reply(200, [
+                {"id": 0, "n_ctx": 163840, "speculative": False, "is_processing": True, "id_task": 7,
+                 "n_prompt_tokens": 1200 + self.decoded, "n_prompt_tokens_processed": 200,
+                 "n_prompt_tokens_cache": 1000, "params": {"temperature": 1.0},
+                 "next_token": [{"has_next_token": True, "n_remain": -1, "n_decoded": self.decoded}],
+                 "prompt": "private prompt text", "generated": "private reply text"},
+                {"id": 1, "n_ctx": 163840, "speculative": False, "is_processing": False}])
+        if self.path == "/metrics":
+            return self._reply(501, {"error": {"code": 501, "type": "not_supported_error"}})
+        self._reply(404, {})
+
+    def _reply(self, status, body):
+        data = json.dumps(body).encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:  # the monitor gave up on a slow answer
+            pass
+
+
+class CompanionTest(unittest.TestCase):
+    def setUp(self):
+        FakeLlama.health, FakeLlama.delay, FakeLlama.decoded = 200, 0.0, 0
+        self.llama = serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeLlama))
+        self.addCleanup(self.llama.server_close)
+        self.addCleanup(self.llama.shutdown)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.key_file = Path(directory.name) / "llama_api_keys"
+        self.key_file.write_text(f"\n{LLAMA_KEY}\nsecond-key\n")
+        self.target = {"profile": "qwen4-glimmer", "label": "Qwen4 + Glimmer", "server": "llama.cpp",
+                       "port": self.llama.server_address[1], "alias": "glimmer-1.5", "sessions": 2,
+                       "context": 81920, "key_file": str(self.key_file)}
+
+    def companion(self, **options):
+        return gm.Companion(lambda: self.target, **options)
+
+    def test_a_gufo_companion_is_polled_like_the_primary_with_the_monitors_key(self):
+        gufo = serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGufo))
+        self.addCleanup(gufo.server_close)
+        self.addCleanup(gufo.shutdown)
+        target = {"profile": "qwen4-glimmer", "label": "Qwen4 + Glimmer", "server": "gufo",
+                  "port": gufo.server_address[1]}
+        companion = gm.Companion(lambda: target, GUFO_KEY)
+        self.addCleanup(setattr, FakeGufo, "counters", FakeGufo.counters)
+        decoded = FakeGufo.counters["predicted"]
+        for t in range(1, 6):  # the generating session gains 10 tokens a second
+            FakeGufo.counters = {**FakeGufo.counters, "predicted": decoded + 10 * t}
+            companion.poll_once(float(t))
+        view = companion.view()
+        self.assertEqual((view["server"], view["state"], view["model"], view["port"], view["queued"]),
+                         ("gufo", "ready", "fn · fn-sub", gufo.server_address[1], 2))
+        self.assertEqual(view["props"]["fn"]["total_slots"], 1)
+        busy, idle = view["slots"]
+        self.assertEqual((busy["model"], busy["processing"], busy["prompt_tokens"], busy["n_ctx"]),
+                         ("fn", True, 1000, 262144))
+        self.assertAlmostEqual(busy["decode_tps"], 10.0)
+        self.assertEqual((idle["model"], idle["processing"]), ("fn-sub", False))
+        monitor = gm.Monitor(gm.GufoClient("http://127.0.0.1:9", None), NoTelemetry())
+        monitor.companion = companion
+        self.assertNotIn(GUFO_KEY.encode(), monitor.snapshot())
+        refused = gm.Companion(lambda: target, "wrong")
+        refused.poll_once(1.0)
+        self.assertEqual((refused.view()["state"], refused.view()["slots"]), ("down", None))
+        self.assertIn("API key", refused.view()["detail"])
+        gufo.shutdown()
+        gufo.server_close()
+        companion.poll_once(6.0)
+        self.assertEqual((companion.view()["state"], companion.view()["slots"]), ("down", None))
+
+    def test_ready_with_a_generating_and_an_idle_session_and_no_content_or_key(self):
+        companion = self.companion()
+        for t in range(1, 7):  # 25 tokens a second
+            FakeLlama.decoded = 25 * t
+            companion.poll_once(float(t))
+        view = companion.view()
+        self.assertEqual((view["server"], view["state"], view["detail"], view["model"]),
+                         ("llama.cpp", "ready", "", "glimmer-1.5"))
+        self.assertEqual((view["build"], view["total_slots"], view["n_ctx"], view["sessions"], view["context"]),
+                         ("b13171-7e35f9827", 2, 163840, 2, 81920))
+        self.assertIsNone(view["queued"])  # no --metrics: not reported, not zero
+        busy, idle = view["slots"]
+        self.assertEqual((busy["processing"], busy["used_tokens"], busy["cached_tokens"], busy["processed_tokens"],
+                          busy["decoded_tokens"], busy["remaining"], busy["n_ctx"]),
+                         (True, 1350, 1000, 200, 150, None, 163840))
+        self.assertAlmostEqual(busy["decode_tps"], 25.0)
+        self.assertEqual((idle["processing"], idle["used_tokens"], idle["decoded_tokens"], idle["decode_tps"]),
+                         (False, None, None, None))
+        monitor = gm.Monitor(gm.GufoClient("http://127.0.0.1:9", None), NoTelemetry())
+        monitor.companion = companion
+        state = monitor.snapshot()
+        self.assertEqual(json.loads(state)["companion"], view)
+        for secret in (LLAMA_KEY, "private prompt text", "private reply text", "secret template", "temperature"):
+            self.assertNotIn(secret.encode(), state)
+
+    def test_loading_and_down(self):
+        FakeLlama.health = 503
+        companion = self.companion()
+        companion.poll_once(1.0)
+        view = companion.view()
+        self.assertEqual((view["state"], view["slots"], view["model"]), ("loading", None, "glimmer-1.5"))
+        self.llama.shutdown()
+        self.llama.server_close()
+        companion.poll_once(2.0)
+        view = companion.view()
+        self.assertEqual((view["state"], view["slots"]), ("down", None))
+        self.assertIn(str(self.target["port"]), view["detail"])
+
+    def test_a_rejected_or_missing_key_says_so_and_shows_no_sessions(self):
+        self.key_file.write_text("stale-key\n")
+        companion = self.companion()
+        companion.poll_once(1.0)
+        view = companion.view()
+        self.assertEqual((view["state"], view["slots"]), ("ready", None))
+        self.assertIn("rejected", view["detail"])
+        self.assertNotIn("stale-key", json.dumps(view))
+        self.key_file.unlink()
+        companion.poll_once(2.0)
+        self.assertIn("cannot read", companion.view()["detail"])
+        self.key_file.write_text(LLAMA_KEY)  # a rotated key is read on the next poll
+        companion.poll_once(3.0)
+        self.assertEqual(len(companion.view()["slots"]), 2)
+
+    def test_a_slow_companion_neither_delays_gufo_nor_hangs(self):
+        gufo = serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGufo))
+        self.addCleanup(gufo.server_close)
+        self.addCleanup(gufo.shutdown)
+        FakeLlama.delay = 1.0
+        companion = self.companion(poll_s=0.05, timeout=0.2)
+        monitor = gm.Monitor(gm.GufoClient(f"http://127.0.0.1:{gufo.server_address[1]}", GUFO_KEY),
+                             NoTelemetry())
+        monitor.companion = companion
+        stop = threading.Event()
+        thread = threading.Thread(target=companion.run, args=(stop,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+        deadline = time.monotonic() + 3
+        while companion.view() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        started = time.monotonic()
+        monitor.poll_once()
+        self.assertLess(time.monotonic() - started, 0.5)
+        state = json.loads(monitor.snapshot())
+        self.assertEqual(state["status"]["state"], "ready")
+        self.assertEqual((state["companion"]["state"], state["companion"]["slots"]), ("down", None))
+        self.assertIn("timed out", state["companion"]["detail"])
+
+    def test_no_companion_without_a_running_profile_that_has_one(self):
+        monitor = gm.Monitor(gm.GufoClient("http://127.0.0.1:9", None), NoTelemetry())
+        self.assertIsNone(json.loads(monitor.snapshot())["companion"])
+        companion = gm.Companion(lambda: None)
+        companion.poll_once(1.0)
+        self.assertIsNone(companion.view())
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            runtime = {"image": "gufo-test", "repo": str(root), "rocm": str(root), "keys_dir": str(root / "keys"),
+                       "model_roots": [str(root)], "log_dir": str(root), "unit_dir": str(root / "units"),
+                       "binaries": {"local": str(root / "gufo")},
+                       "llama_binaries": {"llama": str(root / "llama-server")}}
+            server = {"mmproj": None, "speculative": "none", "draft_model": None, "sessions": None,
+                      "context": None, "cache_ram_bytes": None, "max_pending": None,
+                      "max_pending_per_client": None, "peek_sessions": None, "extra_args": []}
+            primary = {"kind": "llm", "binary": "local", "model": str(root / "a.gguf"), "port": 1234,
+                       "session_classes": [], **server}
+            glimmer = {"binary": "llama", "model": str(root / "b.gguf"), "port": 1238,
+                       "session_classes": [{"name": "glimmer-1.5", "count": 2, "context": 81920}], **server}
+            native = {"binary": "local", "model": str(root / "b.gguf"), "port": 1238,
+                      "session_classes": [{"name": "glimmer-1.5", "count": 2, "context": 81920}], **server}
+            (root / "profiles.json").write_text(json.dumps({"profiles": [
+                {"id": "qwen4", "label": "Qwen4", **primary},
+                {"id": "qwen4-glimmer", "label": "Qwen4 + Glimmer", **primary, "companion": glimmer},
+                {"id": "qwen4-native", "label": "Qwen4 + native Glimmer", **primary, "companion": native}]}))
+            (root / "management.json").write_text(json.dumps({"gufo_command": [str(root / "gufo")], "runtime": runtime}))
+            manager = gm.management_module().Management(root / "management.json")
+            states = {"qwen4": "active", "qwen4-glimmer": "inactive", "qwen4-native": "failed"}
+            with mock.patch.object(manager, "_profile_states", return_value=states):
+                self.assertIsNone(manager.active_companion())
+            with mock.patch.object(manager, "_profile_states",
+                                   return_value={**states, "qwen4": "inactive", "qwen4-glimmer": "active"}):
+                self.assertEqual(manager.active_companion(), {
+                    "profile": "qwen4-glimmer", "label": "Qwen4 + Glimmer", "port": 1238, "server": "llama.cpp",
+                    "alias": "glimmer-1.5", "sessions": 2, "context": 81920,
+                    "key_file": str(root / "keys" / "llama_api_keys")})
+            with mock.patch.object(manager, "_profile_states",
+                                   return_value={**states, "qwen4": "inactive", "qwen4-native": "activating"}):
+                self.assertEqual(manager.active_companion(), {
+                    "profile": "qwen4-native", "label": "Qwen4 + native Glimmer", "port": 1238, "server": "gufo"})
+
+
 if __name__ == "__main__":
     unittest.main()

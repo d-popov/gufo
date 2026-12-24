@@ -343,7 +343,10 @@ function renderPill() {
   detail.hidden = !message;
 
   const models = (state.models ?? []).map((m) => m.id);
-  $('model').textContent = models.length ? models.join(' · ') : status.model ?? '';
+  const gufo = models.length ? models.join(' · ') : status.model ?? '';
+  const companion = state.companion;
+  $('model').textContent = companion ? [gufo, `${companionName(companion)} (${companionServer(companion)}, `
+    + `${companionState(companion)})`].filter(Boolean).join(' · ') : gufo;
 }
 
 // The server's performance while sessions run, as the share of the best a single session
@@ -369,52 +372,129 @@ function renderPerformance() {
 
 // ---------------------------------------------------------------- sessions
 
-function renderSessions() {
-  const body = $('sessions').tBodies[0];
+function sessionState(processing, generating, rate) {
+  if (processing && generating) return ['Generating', 'state-busy', rate];
+  if (processing) return ['Reading prompt', 'state-prompt', rate];
+  return ['Idle', 'muted', ''];
+}
+
+function contextCell(used, nCtx) {
+  if (used == null) return '—';
+  const share = nCtx ? Math.min(1, used / nCtx) : 0;
+  const bar = el('span');
+  bar.style.width = `${(share * 100).toFixed(1)}%`;
+  if (share > 0.85) bar.className = 'high';
+  return el('div', { class: 'fill' }, el('div', { class: 'bar' }, bar),
+    el('span', { class: 'muted' }, `${fmt(used, 0)} / ${fmt(nCtx, 0)}`));
+}
+
+function companionState(companion) {
+  return { ready: 'ready', loading: 'loading' }[companion.state] ?? 'down';
+}
+
+function companionServer(companion) {
+  return companion.server === 'gufo' ? 'Gufo' : 'llama.cpp';
+}
+
+function companionName(companion) {
+  return companion.model || companion.label;
+}
+
+function slotGroups(slots) {
   const groups = new Map();
-  for (const slot of state.slots ?? []) {
+  for (const slot of slots) {
     const key = slot.model ?? '';
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(slot);
   }
+  return groups;
+}
+
+function groupSummary(model, slots) {
+  return `${model ? `${model} · ` : ''}${slots.length} session${slots.length === 1 ? '' : 's'} × `
+    + `${fmt(slots[0].n_ctx, 0)} context`;
+}
+
+function gufoSlotRow(slot) {
+  const generating = slot.decoded_tokens > 0 || slot.decode_tps > 0;
+  const [stateText, stateClass, rate] = sessionState(slot.processing, generating,
+    generating ? fmt(slot.decode_tps, 1) : fmt(slot.prefill_tps, 0));
+  const cachedShare = slot.prompt_tokens ? (100 * slot.cached_tokens) / slot.prompt_tokens : null;
+  return el('tr', {},
+    el('td', {}, `#${slot.id}`),
+    el('td', { class: stateClass }, stateText),
+    el('td', {}, contextCell(slot.prompt_tokens + slot.decoded_tokens, slot.n_ctx)),
+    el('td', { class: 'num' }, fmt(slot.prompt_tokens, 0)),
+    el('td', { class: 'num' }, cachedShare == null ? '—' : `${fmt(cachedShare, 0)} %`),
+    el('td', { class: 'num' }, fmt(slot.decoded_tokens, 0)),
+    el('td', { class: 'num' }, rate));
+}
+
+// A llama.cpp session: what its /slots reports, and a dash for what it does not. n_prompt_tokens
+// counts every token the session holds; the prompt's own length is not reported, only the tokens
+// read so far (from cache and processed). Its sessions share one KV pool (--kv-unified), so each
+// may fill the whole of n_ctx.
+function llamaSlotRow(slot) {
+  const generating = slot.decoded_tokens > 0 || slot.decode_tps > 0;
+  const [stateText, stateClass, rate] = sessionState(slot.processing, generating,
+    generating ? fmt(slot.decode_tps, 1) : fmt(slot.prefill_tps, 0));
+  const read = slot.cached_tokens == null || slot.processed_tokens == null ? null
+    : slot.cached_tokens + slot.processed_tokens;
+  return el('tr', {},
+    el('td', {}, `#${slot.id}`),
+    el('td', { class: stateClass }, stateText),
+    el('td', { title: 'Tokens the session holds, prompt and generated, of the context it may fill' },
+      contextCell(slot.used_tokens, slot.n_ctx)),
+    el('td', { class: 'num', title: 'Prompt tokens read so far, from cache and processed' }, fmt(read, 0)),
+    el('td', { class: 'num' }, read ? `${fmt((100 * slot.cached_tokens) / read, 0)} %` : '—'),
+    el('td', { class: 'num' }, fmt(slot.decoded_tokens, 0)),
+    el('td', { class: 'num' }, rate));
+}
+
+// The running profile's companion, a Gufo or a llama.cpp server, after the primary's sessions.
+function companionRows(companion) {
+  const gufo = companion.server === 'gufo';
+  const parts = [companionName(companion), `${companionServer(companion)} companion :${companion.port}`,
+    companionState(companion)];
+  if (gufo && companion.slots?.length) {
+    parts.push([...slotGroups(companion.slots)].map(([model, slots]) =>
+      groupSummary(model === companion.model ? '' : model, slots)).join(', '));
+  } else if (!gufo && companion.sessions && companion.context) {
+    parts.push(`${companion.sessions} session${companion.sessions === 1 ? '' : 's'} sharing `
+      + `${fmt(companion.n_ctx ?? companion.sessions * companion.context, 0)} context`);
+  }
+  if (companion.queued != null) parts.push(`${fmt(companion.queued, 0)} queued`);
+  if (companion.detail) parts.push(companion.detail);
+  const rows = [el('tr', { class: 'group' }, el('td', { colspan: '7' }, parts.join(' · ')))];
+  if (companion.slots == null) {
+    rows.push(el('tr', {}, el('td', { colspan: '7', class: 'muted' },
+      companion.state === 'ready' ? 'Sessions unknown.' : 'The companion server is not ready.')));
+  } else if (!companion.slots.length) {
+    rows.push(el('tr', {}, el('td', { colspan: '7', class: 'muted' }, 'No sessions reported.')));
+  }
+  for (const slot of companion.slots ?? []) rows.push(gufo ? gufoSlotRow(slot) : llamaSlotRow(slot));
+  return rows;
+}
+
+function renderSessions() {
+  const body = $('sessions').tBodies[0];
+  const companion = state.companion;
+  const groups = slotGroups(state.slots ?? []);
   const rows = [];
   if (!groups.size) {
     rows.push(el('tr', {}, el('td', { colspan: '7', class: 'muted' },
       state.status?.state === 'ready' ? 'No sessions reported.' : 'The inference server is not ready.')));
   }
-  const multiple = groups.size > 1 || (groups.size === 1 && !groups.has(''));
+  // Beside a companion every group is named, so each session's server is plain.
+  const multiple = companion || groups.size > 1 || (groups.size === 1 && !groups.has(''));
   for (const [model, slots] of groups) {
     if (multiple) {
-      const ctx = slots[0].n_ctx;
-      rows.push(el('tr', { class: 'group' }, el('td', { colspan: '7' },
-        `${model} · ${slots.length} session${slots.length === 1 ? '' : 's'} × ${fmt(ctx, 0)} context`)));
+      const name = companion ? [model || state.models?.[0]?.id, 'Gufo'].filter(Boolean).join(' · ') : model;
+      rows.push(el('tr', { class: 'group' }, el('td', { colspan: '7' }, groupSummary(name, slots))));
     }
-    for (const slot of slots) {
-      const used = slot.prompt_tokens + slot.decoded_tokens;
-      const share = slot.n_ctx ? Math.min(1, used / slot.n_ctx) : 0;
-      let stateText = 'Idle';
-      let stateClass = 'muted';
-      let rate = '';
-      if (slot.processing && (slot.decoded_tokens > 0 || slot.decode_tps > 0)) {
-        [stateText, stateClass, rate] = ['Generating', 'state-busy', fmt(slot.decode_tps, 1)];
-      } else if (slot.processing) {
-        [stateText, stateClass, rate] = ['Reading prompt', 'state-prompt', fmt(slot.prefill_tps, 0)];
-      }
-      const bar = el('span');
-      bar.style.width = `${(share * 100).toFixed(1)}%`;
-      if (share > 0.85) bar.className = 'high';
-      const cachedShare = slot.prompt_tokens ? (100 * slot.cached_tokens) / slot.prompt_tokens : null;
-      rows.push(el('tr', {},
-        el('td', {}, `#${slot.id}`),
-        el('td', { class: stateClass }, stateText),
-        el('td', {}, el('div', { class: 'fill' }, el('div', { class: 'bar' }, bar),
-          el('span', { class: 'muted' }, `${fmt(used, 0)} / ${fmt(slot.n_ctx, 0)}`))),
-        el('td', { class: 'num' }, fmt(slot.prompt_tokens, 0)),
-        el('td', { class: 'num' }, cachedShare == null ? '—' : `${fmt(cachedShare, 0)} %`),
-        el('td', { class: 'num' }, fmt(slot.decoded_tokens, 0)),
-        el('td', { class: 'num' }, rate)));
-    }
+    for (const slot of slots) rows.push(gufoSlotRow(slot));
   }
+  if (companion) rows.push(...companionRows(companion));
   body.replaceChildren(...rows);
 }
 
@@ -531,7 +611,7 @@ function applyTick(tick) {
     requestsDirty = true;
   }
   for (const key of ['status', 'models', 'props', 'slots', 'sample', 'totals', 'log_totals',
-                     'key_usage', 'key_reload', 'peak_tps', 'seq']) {
+                     'key_usage', 'key_reload', 'peak_tps', 'companion', 'seq']) {
     state[key] = tick[key];
   }
   const history = state.history;
