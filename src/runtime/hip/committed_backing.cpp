@@ -302,8 +302,6 @@ struct BackingState : std::enable_shared_from_this<BackingState> {
           surrendered_pages.push_back(p);
           released += page;
         }
-        for (const auto p : result.retired)
-          mark(p);
         surrendered_bytes.fetch_add(result.released.size() * page,
                                     std::memory_order_relaxed);
         const std::lock_guard lock(lend_mutex);

@@ -64,8 +64,8 @@ int main() {
   if (hipSetDevice(0) != hipSuccess)
     return 1;
   auto pool = gufo::mem::PagePool::ForDevice(0);
-  if (!pool || !pool->exportable()) {
-    std::puts("mem_cache_surrender_test: no exportable state pages; skipped");
+  if (!pool || !pool->lendable()) {
+    std::puts("mem_cache_surrender_test: no lendable state pages; skipped");
     return 0;
   }
   // Every page moves only through this test's calls.

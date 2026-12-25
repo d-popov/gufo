@@ -133,10 +133,15 @@ public:
   /// Stops the pool thread; pages stay where they are. At process exit.
   void Stop();
 
-  /// Whether pages can back a CPU view (exported as device-memory files),
-  /// which RAM-cache payloads need, and the GPU heap covers host memory
-  /// (mem::HeapCoversHost), so the cache may borrow them.
-  [[nodiscard]] bool exportable() const noexcept { return exportable_; }
+  /// Whether the RAM cache may borrow pages: the device runtime gives them
+  /// a CPU view, which cache payloads need, and still lets a session map
+  /// them, and the GPU heap covers host memory (mem::HeapCoversHost).
+  [[nodiscard]] bool lendable() const noexcept { return lendable_; }
+  /// Device and CPU access, for the lender's own mapping of a page.
+  [[nodiscard]] const std::array<hipMemAccessDesc, 2>& lender_access()
+      const noexcept {
+    return lender_access_;
+  }
   /// A new page for a lender, never one of the free pages (the regions'
   /// working set). Made from free 2 MiB blocks above the free floor, or,
   /// with `may_reclaim` (while loading, when a compaction stall costs
@@ -445,7 +450,8 @@ private:
   /// Under fixup_mutex_: the scratch addresses.
   std::array<Alias, kScratchPages> aliases_;
   std::unordered_map<const Region*, Job> jobs_;
-  bool exportable_{false};
+  bool lendable_{false};
+  std::array<hipMemAccessDesc, 2> lender_access_{};
   /// Lenders, and the lender each lent page belongs to. lender_mutex_ is
   /// never held with mutex_ or during a call into a lender.
   std::mutex lender_mutex_;

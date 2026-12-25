@@ -54,26 +54,46 @@ hipMemAllocationProp DeviceProp(int device) {
   return prop;
 }
 
-// Pages that can be exported as device-memory files, so the RAM cache can
-// give its payload pages a CPU view. Probed once: the driver may refuse.
-bool SupportsExport(hipMemAllocationProp prop) {
-  if (!platform::CanMapDeviceFiles())
-    return false;
-  prop.requestedHandleType = hipMemHandleTypePosixFileDescriptor;
+// Pages the RAM cache can lend: the device runtime grants the CPU access to a
+// mapping (its view of the payload) and the device access to a second mapping
+// of the same page (the borrower). The page is never exported as a file: ROCm
+// refuses access to every later mapping of an exported page. Probed once: the
+// driver may refuse.
+bool SupportsLending(const hipMemAllocationProp& prop,
+                     const std::array<hipMemAccessDesc, 2>& lender_access,
+                     const hipMemAccessDesc& borrower_access) {
   hipMemGenericAllocationHandle_t handle{};
   if (hipMemCreate(&handle, kPageBytes, &prop, 0) != hipSuccess) {
     (void)hipGetLastError();
     return false;
   }
-  int fd = -1;
-  const bool exported =
-      hipMemExportToShareableHandle(
-          &fd, handle, hipMemHandleTypePosixFileDescriptor, 0) == hipSuccess;
+  std::uint64_t freed_at = 0;
+  auto* base =
+      static_cast<std::byte*>(ReserveAddresses(2 * kPageBytes, &freed_at));
+  bool supported = false;
+  // The runtime puts the CPU view inside its own reservation of the range.
+  if (base && platform::IsAddressRangeReserved(base, 2 * kPageBytes)) {
+    std::byte* second = base + kPageBytes;
+    const bool first_mapped =
+        hipMemMap(base, kPageBytes, 0, handle, 0) == hipSuccess;
+    const bool lender =
+        first_mapped && hipMemSetAccess(base, kPageBytes, lender_access.data(),
+                                        lender_access.size()) == hipSuccess;
+    const bool second_mapped =
+        lender && hipMemMap(second, kPageBytes, 0, handle, 0) == hipSuccess;
+    supported =
+        second_mapped &&
+        hipMemSetAccess(second, kPageBytes, &borrower_access, 1) == hipSuccess;
+    if (second_mapped)
+      (void)hipMemUnmap(second, kPageBytes);
+    if (first_mapped)
+      (void)hipMemUnmap(base, kPageBytes);
+  }
+  if (base)
+    FreeAddresses(base, 2 * kPageBytes, RemapBarrier::Stamp());
   (void)hipGetLastError();
-  if (exported)
-    platform::CloseDeviceFile(fd);
   (void)hipMemRelease(handle);
-  return exported;
+  return supported;
 }
 
 // Per pool, the copies and clears this thread queued: `owner` counts those
@@ -218,18 +238,19 @@ PagePool::PagePool(int device, std::function<bool(std::uint64_t)> may_create,
   const auto memory = platform::QueryHostMemory();
   if (hipMemGetInfo(&heap_free, &heap_total) != hipSuccess)
     (void)hipGetLastError();
-  exportable_ = HeapCoversHost(heap_total, memory ? memory->total_bytes : 0) &&
-                SupportsExport(prop_);
-  if (exportable_) {
-    prop_.requestedHandleType = hipMemHandleTypePosixFileDescriptor;
+  access_.location = prop_.location;
+  access_.flags = hipMemAccessFlagsProtReadWrite;
+  lender_access_ = {access_, access_};
+  lender_access_[1].location = {hipMemLocationTypeHost, 0};
+  lendable_ = HeapCoversHost(heap_total, memory ? memory->total_bytes : 0) &&
+              SupportsLending(prop_, lender_access_, access_);
+  if (lendable_) {
     StateLedger::Process().EnableLending();
     SetLendableRangeFactory(&CreateVmmLendableRange);
     SetSharedRowsFactory(&CreateParkedRows);
   }
   // Every demand-mapped region remaps addresses (RemapBarrier).
   InstallRemapBarrierDevice();
-  access_.location = prop_.location;
-  access_.flags = hipMemAccessFlagsProtReadWrite;
   thread_ = std::thread([this] { Run(); });
 }
 

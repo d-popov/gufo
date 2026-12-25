@@ -133,13 +133,15 @@ ledger as `state_reserved_mib`, `state_mapped_mib`, `state_pooled_mib` and
 
 The RAM cache keeps its payloads in pool pages, not in pinned host memory
 (`mem::LendableRange`, `src/runtime/hip/state_lendable_range.cpp`). Each page is
-mapped for the GPU, exported as a dma-buf and mapped for the CPU at the same
-address, so one pointer serves memcpy, kernels and copies. As of November 2026
+mapped with GPU and CPU access at one address, so one pointer serves memcpy, kernels and copies. As of November 2026
 on gfx1151, the CPU reads these pages at 28 GB/s and writes at 26 GB/s (as
 malloc memory), and GPU copies into them run at 107 GB/s, against 51 GB/s for
 registered host pages. Each page is faulted in for the CPU when it is
 committed: the driver fills page tables on fault, and a first touch on a
-capture path cost up to 10 ms.
+capture path cost up to 10 ms. The page is never exported as a file: ROCm
+refuses access to every later mapping of an exported page, which failed the
+session that borrowed it (`state page access failed`). The pool probes a
+second mapping at start.
 
 The cache's **own grant** is what it would get without borrowing. On top of
 it, the cache may **borrow** the outstanding state, up to its cap. The cache
@@ -190,7 +192,7 @@ before.
 The load log reports `borrowable_bytes`, `usable_borrow_bytes` and
 `own_grant_bytes` on the cache's `configured` event and `backing=state_pages`
 on `backing_prepared`. Without
-virtual memory management, exportable pages or a CPU reservation of the range
+virtual memory management, lendable pages or a CPU reservation of the range
 (Windows today), the cache keeps pinned host pages and does not borrow.
 
 It also does not borrow where the GPU heap is smaller than host memory less

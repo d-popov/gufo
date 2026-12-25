@@ -45,7 +45,6 @@ public:
       if (state_[p] == State::kAbsent)
         continue;
       std::byte* page = base_ + p * kPageBytes;
-      platform::UnmapDeviceFileAt(page, kPageBytes);
       (void)hipMemUnmap(page, kPageBytes);
       unmapped = true;
       if (state_[p] == State::kCommitted) {
@@ -75,9 +74,9 @@ public:
     if (first > pages_ || count > pages_ - first)
       return false;
     const std::lock_guard lock(mutex_);
-    // Pages first, in order, then their mappings in parallel: exporting and
-    // mapping a page for the CPU costs about 0.15 ms, so 17 GB of cache took
-    // 0.9 s at load on one thread.
+    // Pages first, in order, then their mappings in parallel: mapping
+    // and faulting in a page for the CPU costs about 0.15 ms, so 17 GB of cache
+    // took 0.9 s at load on one thread.
     std::vector<std::size_t> wanted;
     std::vector<hipMemGenericAllocationHandle_t> handles;
     bool complete = true;
@@ -152,24 +151,10 @@ public:
       if (p >= pages_ || state_[p] != State::kCommitted)
         continue;
       std::byte* page = base_ + p * kPageBytes;
-      // The CPU view first, then the GPU mapping: the page's memory goes
-      // back to the driver only once both are gone.
-      platform::UnmapDeviceFileAt(page, kPageBytes);
+      // Unmapping drops the CPU view too. A page that stays mapped stays
+      // committed.
       if (hipMemUnmap(page, kPageBytes) != hipSuccess) {
         (void)hipGetLastError();
-        // Still mapped for the GPU: give the CPU its view back and keep the
-        // page. Without one the owner must never use it again, so it is
-        // reported released and stays retired here.
-        int fd = -1;
-        if (hipMemExportToShareableHandle(&fd, handles_[p],
-                                          hipMemHandleTypePosixFileDescriptor,
-                                          0) == hipSuccess &&
-            platform::MapDeviceFileAt(page, kPageBytes, fd))
-          continue;
-        (void)hipGetLastError();
-        state_[p] = State::kRetired;
-        ledger.RemoveLendable(kPageBytes);
-        result.retired.push_back(p);
         continue;
       }
       const auto handle = handles_[p];
@@ -228,8 +213,7 @@ public:
   }
 
 private:
-  // kRetired: a decommit that could not unmap the page; never used again.
-  enum class State : std::uint8_t { kAbsent, kCommitted, kLent, kRetired };
+  enum class State : std::uint8_t { kAbsent, kCommitted, kLent };
   struct Owner {
     Select select;
     Restore restore;
@@ -242,23 +226,19 @@ private:
     return owner_;
   }
 
-  // GPU mapping, then the CPU view of the same page at the same address.
-  // A failure after the GPU map unmaps it again: rare, and Commit runs off
-  // the serving path.
+  // Maps the page for the GPU and the CPU at one address, then faults the CPU
+  // view in. A failure after the map unmaps it again: rare, and Commit runs
+  // off the serving path.
   bool MapPage(std::size_t p, hipMemGenericAllocationHandle_t handle) {
     std::byte* page = base_ + p * kPageBytes;
     if (hipMemMap(page, kPageBytes, 0, handle, 0) != hipSuccess) {
       (void)hipGetLastError();
       return false;
     }
-    int fd = -1;
-    const bool mapped =
-        hipMemSetAccess(page, kPageBytes, &pool_->access(), 1) == hipSuccess &&
-        hipMemExportToShareableHandle(&fd, handle,
-                                      hipMemHandleTypePosixFileDescriptor,
-                                      0) == hipSuccess &&
-        platform::MapDeviceFileAt(page, kPageBytes, fd);
-    if (mapped) {
+    const auto& access = pool_->lender_access();
+    if (hipMemSetAccess(page, kPageBytes, access.data(), access.size()) ==
+        hipSuccess) {
+      platform::FaultInPages(page, kPageBytes);
       // A page committed where another was decommitted: the cache settles
       // before the device writes a capture there (PagePool::SettleRemaps).
       if (!RemapBarrier::Clean(unmapped_at_[p]))
@@ -266,7 +246,6 @@ private:
       return true;
     }
     (void)hipGetLastError();
-    platform::UnmapDeviceFileAt(page, kPageBytes);
     (void)hipMemUnmap(page, kPageBytes);
     (void)hipGetLastError();
     return false;
@@ -295,7 +274,7 @@ std::shared_ptr<LendableRange> CreateVmmLendableRange(std::size_t bytes) {
     return nullptr;
   }
   auto pool = PagePool::ForDevice(device);
-  if (!pool || !pool->exportable())
+  if (!pool || !pool->lendable())
     return nullptr;
   const std::size_t reserved = RoundUpToPage(bytes);
   std::uint64_t freed_at = 0;

@@ -75,7 +75,7 @@ std::shared_ptr<PagePark> PagePark::ForDevice(int device) {
   auto pool = PagePool::ForDevice(device);
   // Parked pages are device heap pages, as the pages the cache borrows:
   // only where the heap covers host memory.
-  if (!pool || !pool->exportable())
+  if (!pool || !pool->lendable())
     return nullptr;
   const std::lock_guard lock(parks_mutex);
   auto& park = (*parks)[device];

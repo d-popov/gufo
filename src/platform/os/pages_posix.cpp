@@ -296,8 +296,15 @@ bool DevicePagesUseHostMemory() noexcept {
   return true;
 }
 
-bool CanMapDeviceFiles() noexcept {
-  return true;
+void FaultInPages(void* address, std::size_t bytes) noexcept {
+  // The driver fills the page table on fault, a few pages at a time: on
+  // 128 MiB the first CPU read took 13.3 ms instead of 5.1 ms and the first
+  // write 6.7 ms instead of 2.3 ms (after a read-only touch), on a capture
+  // path. This costs about 5 ms per 128 MiB here.
+  const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+  auto* data = static_cast<volatile std::byte*>(address);
+  for (std::size_t offset = 0; offset < bytes; offset += page)
+    data[offset] = data[offset];
 }
 
 bool IsAddressRangeReserved(const void* address, std::size_t bytes) {
@@ -318,36 +325,6 @@ bool IsAddressRangeReserved(const void* address, std::size_t bytes) {
     next = hi;
   }
   return next >= end;
-}
-
-bool MapDeviceFileAt(void* address, std::size_t bytes,
-                     std::intptr_t handle) noexcept {
-  const int fd = static_cast<int>(handle);
-  void* mapped = mmap(address, bytes, PROT_READ | PROT_WRITE,
-                      MAP_SHARED | MAP_FIXED, fd, 0);
-  close(fd);
-  if (mapped != address)
-    return false;
-  // The driver fills the page table on fault, a few pages at a time, and
-  // MAP_POPULATE does not apply. Fault it in now, for reads and writes: on
-  // 128 MiB the first CPU read took 13.3 ms instead of 5.1 ms and the first
-  // write 6.7 ms instead of 2.3 ms (after a read-only touch), on a capture
-  // path. Rewriting one byte per page with itself costs about 5 ms per
-  // 128 MiB here, when the pages are committed and nothing else uses them.
-  const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-  auto* data = static_cast<volatile std::byte*>(address);
-  for (std::size_t offset = 0; offset < bytes; offset += page)
-    data[offset] = data[offset];
-  return true;
-}
-
-void CloseDeviceFile(std::intptr_t handle) noexcept {
-  close(static_cast<int>(handle));
-}
-
-void UnmapDeviceFileAt(void* address, std::size_t bytes) noexcept {
-  (void)mmap(address, bytes, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
 }
 
 }  // namespace gufo::platform
