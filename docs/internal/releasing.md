@@ -56,6 +56,11 @@ manifest; release automation owns them. Tags are `vX.Y.Z` and never move.
 
 ## Cutting a release
 
+First work through the preflight checklist, a pinned issue with the checks that CI
+and Devlab don't cover. The [release-preflight
+skill](../../.agents/skills/release-preflight/SKILL.md) creates it from the changes
+since the last release.
+
 1. A maintainer runs **Release automation** (`release-please.yml`) on `main`
    from the Actions tab; it has no schedule.
 2. It opens or updates the release pull request, which bumps `version.txt`,
@@ -85,10 +90,12 @@ tag, reads `version.txt` and reports `gufo version X.Y.Z (<revision>)`.
 Toolboxes' `publish_release.yml` handles the dispatch:
 
 - **Container images:** builds from the tag and pushes `X.Y.Z`, `X.Y` and
-  `latest`. Rolling images follow `main` as `edge` and `sha-<revision>`.
+  `latest`. Rolling images follow `main` as `edge`.
 - **Windows ZIP:** sends the tag as a `windows-release` dispatch to Gufo's
   `windows-release.yml`, which builds it on `main`'s caches with the reusable
-  `windows-build.yml`: it sets the version and revision, runs the CPU suite, and
+  `windows-build.yml`: it sets the version and revision, builds `gufo.exe` without
+  assertions and debug checks (`tools/ci/check-release-build.py` verifies the
+  ZIP), runs the CPU suite, and
   checks `gufo.exe --version` and diagnostics with only the bundled runtime on
   `PATH`. Toolboxes waits for that run, downloads the ZIP and attaches
   `gufo-vX.Y.Z-windows-x86_64.zip` and its `.sha256` to the Gufo release. This

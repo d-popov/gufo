@@ -154,6 +154,9 @@ public:
   [[nodiscard]] SamplingDefaults sampling_defaults() const override;
   [[nodiscard]] std::uint32_t max_context() const override;
   [[nodiscard]] std::vector<ServedModel> served_models() const override;
+  /// What the loaded runner drafts at most per step when it chose its drafter
+  /// itself (ext::TextRunnerDescriptor::draft_limit).
+  [[nodiscard]] std::optional<std::uint32_t> draft_limit() const;
   [[nodiscard]] std::vector<SessionState> session_states() const override;
   [[nodiscard]] std::vector<SessionPeek> session_peeks() const override;
   [[nodiscard]] std::optional<SharedState> shared_state() const override;

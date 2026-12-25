@@ -170,7 +170,7 @@ TEST_CASE("TestAuthorization") {
   for (const std::string path :
        {"/health", "/ready", "/v1/models", "/v1/chat/completions",
         "/v1/responses", "/v1/messages", "/v1/audio/speech",
-        "/v1/audio/transcriptions", "/v1/video/generations", "/echo"}) {
+        "/v1/audio/transcriptions", "/v1/video/generations", "/not-a-route"}) {
     ExpectStatus(secured.Send("POST " + path + " HTTP/1.1\r\n\r\n"), 401);
   }
   for (const std::string header :
@@ -264,14 +264,12 @@ TEST_CASE("TestApiKeyFile") {
     ExpectStatus(send("nobody", "GET", "/health"), 401);
     assert(server.backend->calls == 0);
 
-    // The key's name is its client identity for scheduling and logs.
-    const auto peer = send("alice-secret", "GET", "/peer");
-    ExpectStatus(peer, 200);
-    assert(peer.ends_with("\r\n\r\nalice"));
-    // The text service's model is `test`, which alice may use.
+    // The text service's model is `test`, which alice may use. The key's
+    // name is its client identity for scheduling and logs.
     ExpectStatus(send("alice-secret", "POST", "/v1/completions", completion),
                  200);
     assert(server.backend->calls == 1);
+    assert(server.backend->LastCall().client_id == "alice");
 
     // bob may only use `other`, which this server does not serve. A request
     // naming no model runs on `test` and is refused; one naming `other` passes
@@ -288,7 +286,7 @@ TEST_CASE("TestApiKeyFile") {
             {"/v1/chat/completions",
              R"({"model":"other","messages":[{"role":"user","content":"hi"}]})",
              404},
-            {"/peer", "", 403}}) {
+            {"/not-a-route", "", 403}}) {
       const auto response =
           send("bob-secret", body.empty() ? "GET" : "POST", target, body);
       ExpectStatus(response, status);
@@ -305,7 +303,7 @@ TEST_CASE("TestApiKeyFile") {
          std::vector<std::pair<std::string, std::string>>{
              {"POST", "/v1/completions"},
              {"POST", "/v1/chat/completions"},
-             {"GET", "/peer"},
+             {"GET", "/not-a-route"},
              {"POST", "/metrics"}}) {
       const auto response = send("watch-secret", method, target, completion);
       ExpectStatus(response, 403);
@@ -341,7 +339,7 @@ TEST_CASE("TestApiKeyFile") {
     ExpectStatus(send("boss-secret", "GET", "/slots"), 200);
     ExpectStatus(send("boss-secret", "POST", "/v1/completions", completion),
                  403);
-    ExpectStatus(send("boss-secret", "GET", "/peer"), 403);
+    ExpectStatus(send("boss-secret", "GET", "/not-a-route"), 403);
 
     // Polls take HTTP request ids too. The id the client gets in
     // X-Request-ID after them is the one the backend's work is bound to, which
