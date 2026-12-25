@@ -325,6 +325,7 @@ dependencies = [
  "gufo-media-service",
  "gufo-serve-host",
  "gufo-speech-request",
+ "gufo-testing",
  "gufo-video-jobs",
  "gufo-video-parameters",
  "gufo-video-request",
@@ -393,11 +394,16 @@ name = "gufo-cli"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "gufo-api",
  "gufo-crypto",
+ "gufo-decision",
+ "gufo-embed",
  "gufo-eval",
  "gufo-extension-manager",
  "gufo-ffi",
  "gufo-json",
+ "gufo-media-service",
+ "gufo-serve-host",
  "gufo-video-parameters",
 ]
 
@@ -442,6 +448,7 @@ dependencies = [
  "clap",
  "gufo-http-client",
  "gufo-json",
+ "gufo-testing",
 ]
 
 [[package]]
@@ -454,6 +461,7 @@ dependencies = [
  "gufo-http-client",
  "gufo-json",
  "gufo-sha1",
+ "gufo-testing",
 ]
 
 [[package]]
@@ -497,6 +505,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "gufo-ffi",
+ "gufo-testing",
  "http",
  "http-body-util",
  "hyper",
@@ -579,8 +588,10 @@ dependencies = [
 name = "gufo-media-service"
 version = "0.0.0"
 dependencies = [
+ "gufo-crypto",
  "gufo-ffi",
  "gufo-json",
+ "gufo-png",
  "gufo-serve-host",
 ]
 
@@ -687,11 +698,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-testing"
+version = "0.0.0"
+dependencies = [
+ "rustls",
+]
+
+[[package]]
 name = "gufo-text-launch"
 version = "0.0.0"
 dependencies = [
  "gufo-ffi",
  "gufo-serve-host",
+ "gufo-tp-pair",
 ]
 
 [[package]]

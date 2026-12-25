@@ -567,6 +567,7 @@ add_library(gufo_core STATIC
   src/runtime/constraint/json_constraint_forced.cpp
   src/runtime/constraint/json_constraint_reasoning.cpp
   src/runtime/constraint/json_constraint_state.cpp
+  src/runtime/constraint/json_constraint_tools.cpp
   src/runtime/constraint/json_tool_syntax.cpp
   src/runtime/constraint/json_tool_tags.cpp
   src/runtime/constraint/json_schema_lexeme.cpp
@@ -778,17 +779,12 @@ add_library(gufo_http STATIC
   src/serving/api/image_runner_host.cpp
   src/serving/api/generation_host.cpp
   src/serving/api/text_runner_host.cpp
-  src/serving/api/media_runner_host.cpp
   src/serving/api/video_runner_host.cpp
   src/serving/api/model_service_host.cpp
-  src/serving/embed/cpp/embed_service.cpp
-  src/serving/embed/cpp/embedding_service.cpp
-  src/serving/embed/cpp/rerank_service.cpp
-  src/serving/api/media_model.cpp
-  src/serving/media/media_service/cpp/media_jobs.cpp
-  src/serving/media/media_service/cpp/media_service.cpp
-  src/serving/media/media_service/cpp/media_video.cpp
-  src/serving/media/media_service/cpp/media_work.cpp
+  src/serving/embed/cpp/embed_runner.cpp
+  src/serving/media/media_service/cpp/media_description.cpp
+  src/serving/media/media_service/cpp/media_host.cpp
+  src/serving/media/media_service/cpp/media_model.cpp
   src/serving/audio/cpp/speech_runner.cpp
   src/serving/audio/cpp/transcription_runner.cpp
   src/serving/audio/cpp/tts_service.cpp
@@ -803,7 +799,7 @@ add_library(gufo_http STATIC
   src/serving/api/cache_events_host.cpp
   src/serving/audio/cpp/asr_websocket.cpp
   src/serving/audio/cpp/voice_websocket.cpp
-  src/serving/decision/cpp/decision_service.cpp
+  src/serving/decision/cpp/decision_runner.cpp
   src/serving/api/socket_models_host.cpp
   src/serving/text/chat_request.cpp
   src/serving/text/sampling_request.cpp
@@ -817,15 +813,14 @@ target_link_libraries(gufo_http PUBLIC gufo_logging gufo_ext_runtime gufo_core g
 # gufo_http and gufo_serving.
 add_library(gufo_serve_launch STATIC
   src/serving/launch/serve_launch.cpp
+  src/serving/launch/model_serve_launch.cpp
   src/serving/launch/serve_process.cpp
   src/serving/launch/serve_host/cpp/serve_host.cpp
   src/serving/text/launch/cpp/text_serve_launch.cpp
   src/serving/audio/cpp/speech_serve_launch.cpp
   src/serving/vision/image_service/cpp/image_serve_launch.cpp
   src/serving/vision/video_serve_launch.cpp
-  src/serving/media/media_service/cpp/media_serve_launch.cpp
-  src/serving/embed/cpp/embed_serve_launch.cpp
-  src/serving/decision/cpp/decision_serve_launch.cpp)
+  src/serving/media/media_service/cpp/media_serve_launch.cpp)
 if(NOT WIN32)
   target_sources(gufo_serve_launch PRIVATE
     src/serving/text/launch/cpp/tp_launch.cpp)
@@ -883,6 +878,10 @@ target_compile_definitions(gufo PRIVATE
 
 if (ENGINE_ENABLE_HIP)
   target_link_libraries(gufo PRIVATE gufo_cache_hip)
+endif()
+
+if (WIN32)
+  target_sources(gufo PRIVATE src/platform/os/windows.manifest)
 endif()
 
 if (NOT WIN32)
@@ -1364,6 +1363,11 @@ endfunction()
     LABELS cpu server http
     TIMEOUT 30
     DISCOVER)
+
+  gufo_add_cargo_test(http_connection_test
+    PACKAGE gufo-api MODULE connection_tests::
+    LABELS cpu server http
+    TIMEOUT 60)
 
   add_executable(asr_metrics_test tests/serving/audio/asr_metrics_test.cpp)
   target_link_libraries(asr_metrics_test PRIVATE gufo_http)

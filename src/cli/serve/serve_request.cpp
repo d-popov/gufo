@@ -162,47 +162,31 @@ server::SpeechServeConfig SpeechOf(const GufoCliServeSpeech& options) {
   return speech;
 }
 
-server::EmbeddingServeConfig EmbeddingOf(const GufoCliServeEmbedding& options) {
-  server::EmbeddingServeConfig embedding;
-  embedding.model = PathOf(options.model);
-  embedding.served_model_names =
-      Strings(options.served_model_names, options.served_model_name_count);
-  embedding.default_prompt_name = Native(options.default_prompt_name);
-  return embedding;
+ext::Capability CapabilityOf(GufoCliModelKind kind) {
+  switch (kind) {
+    case GUFO_CLI_MODEL_EMBEDDING:
+      return ext::Capability::kEmbeddings;
+    case GUFO_CLI_MODEL_RERANK:
+      return ext::Capability::kRerank;
+    case GUFO_CLI_MODEL_AUDIO_GENERATION:
+      return ext::Capability::kAudioGeneration;
+    case GUFO_CLI_MODEL_FRAME_POSTPROCESS:
+      return ext::Capability::kFramePostprocess;
+    case GUFO_CLI_MODEL_OBJECT_GENERATION:
+      return ext::Capability::kObjectGeneration;
+    case GUFO_CLI_MODEL_DECISION:
+      break;
+  }
+  return ext::Capability::kDecision;
 }
 
-server::DecisionServeConfig DecisionOf(const GufoCliServeDecision& options) {
-  server::DecisionServeConfig decision;
-  decision.model = PathOf(options.model);
-  decision.mmproj = PathOf(options.mmproj);
-  decision.served_model_names =
-      Strings(options.served_model_names, options.served_model_name_count);
-  Set(options.context, &decision.context);
-  return decision;
-}
-
-server::RerankServeConfig RerankOf(const GufoCliServeRerank& options) {
-  server::RerankServeConfig rerank;
-  rerank.model = PathOf(options.model);
-  rerank.served_model_names =
-      Strings(options.served_model_names, options.served_model_name_count);
-  return rerank;
-}
-
-server::MediaServeConfig MediaOf(const GufoCliServeMedia& options) {
-  server::MediaServeConfig media;
-  const std::string_view modality = View(options.modality);
-  media.capability = modality == "frame-postprocess"
-                         ? server::MediaCapability::kFramePostprocess
-                     : modality == "object-generation"
-                         ? server::MediaCapability::kObjectGeneration
-                         : server::MediaCapability::kAudioGeneration;
-  media.model = PathOf(options.model);
-  Set(options.root, &media.root);
-  Set(options.ttl_seconds, &media.ttl_seconds);
-  media.served_model_names =
-      Strings(options.served_model_names, options.served_model_name_count);
-  return media;
+server::ModelServeConfig ModelOf(const GufoCliServeModel& options) {
+  return {.capability = CapabilityOf(options.kind),
+          .model = PathOf(options.model),
+          .launch = &options.launch,
+          .served_model_name = Native(options.served_model_name),
+          .projector = Native(options.mmproj),
+          .context = options.context};
 }
 
 server::ServeModalityConfig ModalityOf(const GufoCliServeRequest& request) {
@@ -212,14 +196,8 @@ server::ServeModalityConfig ModalityOf(const GufoCliServeRequest& request) {
     return ImageOf(*request.image);
   if (request.speech != nullptr)
     return SpeechOf(*request.speech);
-  if (request.embedding != nullptr)
-    return EmbeddingOf(*request.embedding);
-  if (request.decision != nullptr)
-    return DecisionOf(*request.decision);
-  if (request.rerank != nullptr)
-    return RerankOf(*request.rerank);
-  if (request.media != nullptr)
-    return MediaOf(*request.media);
+  if (request.model != nullptr)
+    return ModelOf(*request.model);
   return TextOf(*request.llm);
 }
 

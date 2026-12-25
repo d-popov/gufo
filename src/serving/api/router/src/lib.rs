@@ -22,7 +22,6 @@ mod llama;
 mod logprobs;
 mod media;
 mod media_request;
-mod media_runner;
 mod memory;
 mod models;
 mod painter;
@@ -43,8 +42,11 @@ mod video;
 mod video_runner;
 mod wire;
 
+pub use decision::{DecideError, Decided, decide_body};
 pub use ffi::*;
 
+#[cfg(test)]
+mod connection_tests;
 #[cfg(test)]
 mod generation_tests;
 #[cfg(test)]

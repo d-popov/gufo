@@ -3,10 +3,9 @@
 use crate::cache_events::Log;
 use crate::decision::Decider;
 use crate::ffi::{
-    GufoApiAuthorization, GufoApiHost, GufoApiJobs, GufoApiModel, GufoApiProps, GufoApiRequestLog,
-    GufoApiSlot, GufoApiTranscriptionRunner,
+    GUFO_API_AUDIO, GUFO_API_IMAGE, GUFO_API_TEXT, GufoApiAuthorization, GufoApiHost, GufoApiJobs,
+    GufoApiModel, GufoApiProps, GufoApiRequestLog, GufoApiSlot, GufoApiTranscriptionRunner,
 };
-use crate::media_runner::Media;
 use crate::memory::copy;
 use crate::painter::Painter;
 use crate::reply::Answer;
@@ -19,6 +18,8 @@ use gufo_audio::speech::Speaker;
 use gufo_embedding_request::GufoEmbeddingOptions;
 use gufo_ffi::guard;
 use gufo_http_server::{GufoHttpBytesSink, GufoHttpSliceView};
+use gufo_media_service::GufoMediaService;
+use gufo_serve_host::ServedNames;
 use http::HeaderMap;
 use http::header::AUTHORIZATION;
 use std::ffi::c_void;
@@ -162,6 +163,14 @@ unsafe impl Send for Host {}
 #[allow(unsafe_code)]
 unsafe impl Sync for Host {}
 
+/// The Rust services behind the table's pointers, which every request shares.
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<gufo_embed::GufoEmbedService>();
+    shared::<gufo_decision::GufoDecisionService>();
+    shared::<gufo_media_service::GufoMediaService>();
+};
+
 #[allow(unsafe_code)]
 impl Host {
     /// `None` when a callback every server needs is missing.
@@ -193,12 +202,15 @@ impl Host {
     }
 
     pub fn has_metrics(&self) -> bool {
-        self.table.metrics.is_some()
+        self.table.metrics.is_some() || self.embeddings().is_some() || self.rerank().is_some()
     }
 
     pub fn device_lost(&self) -> bool {
+        let models = [self.embeddings(), self.rerank()];
+        let lost = models.iter().flatten().any(|model| model.service.device_lost())
+            || self.media().is_some_and(GufoMediaService::device_lost);
         // SAFETY: `new` requires valid callbacks; so for every call below.
-        self.table.device_lost.is_some_and(|call| unsafe { call(self.table.context) } != 0)
+        self.table.device_lost.is_some_and(|call| unsafe { call(self.table.context, lost) } != 0)
     }
 
     pub fn jobs(&self) -> GufoApiJobs {
@@ -206,6 +218,11 @@ impl Host {
         if let Some(call) = self.table.jobs {
             // SAFETY: `jobs` is valid for the call.
             unsafe { call(self.table.context, &mut jobs) };
+        }
+        if let Some((queued, running)) = self.media().map(GufoMediaService::counts) {
+            jobs.counted = true;
+            jobs.queued += queued;
+            jobs.running += running;
         }
         jobs
     }
@@ -232,22 +249,67 @@ impl Host {
     /// The ID of the model that serves, when one is ready.
     pub fn ready(&self) -> Result<Option<Vec<u8>>, Raised> {
         let mut model = Vec::new();
-        let ready = self.ask_bytes(self.table.ready, |id| model = bytes(id).to_vec())?;
-        Ok(ready.then_some(model))
+        if self.ask_bytes(self.table.ready, |id| model = bytes(id).to_vec())? {
+            return Ok(Some(model));
+        }
+        let models = [self.embeddings(), self.rerank()];
+        let ready = models.into_iter().flatten().find(|model| model.service.ready().is_ok());
+        let names = || Some(self.decisions()?.names());
+        let names = || names().or_else(|| self.media().map(GufoMediaService::names));
+        let id = ready.map(Model::id).or_else(|| Some(&names()?.primary[..]));
+        Ok(id.map(<[u8]>::to_vec))
     }
 
+    /// The metrics of the text model, or else of another model that has some.
     pub fn metrics(&self) -> Result<Vec<u8>, Raised> {
+        let other = self.table.metrics.is_none().then(|| self.rerank()).flatten();
+        if let Some(model) = self.embeddings().filter(|_| !self.has_text()).or(other) {
+            return Ok(model.service.render_metrics().into_bytes());
+        }
         let mut text = Vec::new();
         self.ask_bytes(self.table.metrics, |part| text.extend_from_slice(bytes(part)))?;
         Ok(text)
     }
 
-    pub fn models<F: FnMut(&GufoApiModel)>(&self, mut visitor: F) -> Result<bool, Raised> {
-        let Some(call) = self.table.models else { return Ok(false) };
-        ask(&mut visitor, |error, out| {
-            // SAFETY: the sinks match `out`.
-            unsafe { call(self.table.context, Some(value_visitor::<GufoApiModel, F>), error, out) }
-        })
+    /// Passes every served model to `visitor`, in listing order.
+    pub fn models<F: FnMut(&GufoApiModel)>(&self, mut visitor: F) -> Result<(), Raised> {
+        if let Some(call) = self.table.models {
+            let context = self.table.context;
+            ask(&mut visitor, |error, out| {
+                // SAFETY: the sinks match `out`.
+                unsafe { call(context, Some(value_visitor::<GufoApiModel, F>), error, out) }
+            })?;
+        }
+        let mut list =
+            |names: &ServedNames, owner: &str, capability: &str, gufo: &[u8], modalities| {
+                for id in std::iter::once(&names.primary).chain(&names.aliases) {
+                    visitor(&GufoApiModel {
+                        id: view(id),
+                        owned_by: view(owner.as_bytes()),
+                        context_length: 0,
+                        root: view(b""),
+                        capability: view(capability.as_bytes()),
+                        gufo: view(gufo),
+                        modalities,
+                    });
+                }
+            };
+        let ready = |model: &Model<'_>| model.service.ready().is_ok();
+        if let Some(model) = self.embeddings().filter(ready) {
+            list(model.service.names(), "operator-supplied-gemma", "embedding", b"", 0);
+        }
+        if let Some(model) = self.rerank().filter(ready) {
+            list(model.service.names(), "gufo", "rerank", b"", 0);
+        }
+        if let Some(decider) = self.decisions() {
+            let media = if decider.multimodal() { GUFO_API_IMAGE | GUFO_API_AUDIO } else { 0 };
+            list(decider.names(), "gufo", "decision", b"", GUFO_API_TEXT | media);
+        }
+        if let Some(media) = self.media() {
+            let facts = media.facts();
+            list(media.names(), "gufo", facts.capability.name(), &facts.description, 0);
+        }
+        Ok(())
     }
 
     /// The props of the served model `model` names, or the server's.
@@ -278,12 +340,12 @@ impl Host {
 
     fn decide<F: FnMut(&GufoApiAuthorization)>(
         &self,
-        request: [&[u8]; 4],
+        request: [&[u8]; 5],
         authorizations: usize,
         mut visitor: F,
     ) -> Result<bool, Raised> {
         let Some(call) = self.table.authorize else { return Ok(false) };
-        let [method, path, authorization, body] = request.map(view);
+        let [method, path, authorization, body, service] = request.map(view);
         ask(&mut visitor, |error, out| {
             // SAFETY: the sinks match `out`; the views outlive the call.
             unsafe {
@@ -294,12 +356,41 @@ impl Host {
                     authorization,
                     authorizations,
                     body,
+                    service,
                     Some(value_visitor::<GufoApiAuthorization, F>),
                     error,
                     out,
                 )
             }
         })
+    }
+
+    /// The primary name of the Rust service a route of `path` reaches, as
+    /// the router dispatches it (`app::routes`).
+    fn service_model(&self, path: &str) -> Option<&[u8]> {
+        const MEDIA: &[&str] = &[
+            "/v1/images/upscale",
+            "/v1/audio/music",
+            "/v1/audio/sound-effects",
+            "/v1/videos/upscale",
+            "/v1/videos/interpolate",
+            "/v1/3d/generations",
+        ];
+        const EMBEDDINGS: &[&str] = &["/v1/embeddings", "/embeddings", "/embedding"];
+        const RERANK: &[&str] =
+            &["/v1/rerank", "/v1/reranking", "/rerank", "/reranking", "/v2/rerank"];
+        let names = if MEDIA.iter().any(|prefix| path.starts_with(prefix)) {
+            self.media().map(GufoMediaService::names)
+        } else if path == "/v1/systemone" {
+            self.decisions().map(|decider| decider.names())
+        } else if EMBEDDINGS.contains(&path) {
+            self.embeddings().map(|model| model.service.names())
+        } else if RERANK.contains(&path) {
+            self.rerank().map(|model| model.service.names())
+        } else {
+            None
+        };
+        names.map(|names| &names.primary[..])
     }
 
     /// Checks a request's credentials; a server without them takes it.
@@ -313,9 +404,10 @@ impl Host {
         let values = headers.get_all(AUTHORIZATION);
         let authorization = values.iter().next().map_or(&b""[..], |value| value.as_bytes());
         let authorizations = values.iter().count();
+        let service = self.service_model(path).unwrap_or_default();
         let mut admission = None;
         self.decide(
-            [method.as_bytes(), path.as_bytes(), authorization, body],
+            [method.as_bytes(), path.as_bytes(), authorization, body, service],
             authorizations,
             |decision| admission = Some(Admission::of(decision)),
         )?;
@@ -363,9 +455,9 @@ impl Host {
         unsafe { Painter::new(&self.table.images) }
     }
 
-    pub fn media(&self) -> Option<Media<'_>> {
+    pub fn media(&self) -> Option<&GufoMediaService> {
         // SAFETY: as above.
-        unsafe { Media::new(&self.table.media) }
+        unsafe { self.table.media.as_ref() }
     }
 
     pub fn video(&self) -> Option<Video<'_>> {

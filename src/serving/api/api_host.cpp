@@ -15,7 +15,6 @@
 #include "src/runtime/logging/trace.hpp"
 #include "src/serving/api/cache_events_host.hpp"
 #include "src/serving/api/http_authorization.hpp"
-#include "src/serving/api/media_model.hpp"
 #include "src/serving/api/model_facts_host.hpp"
 #include "src/serving/api/model_service_host.hpp"
 #include "src/serving/api/text_runner_host.hpp"
@@ -23,10 +22,6 @@
 #include "src/serving/audio/cpp/speech_runner.hpp"
 #include "src/serving/audio/cpp/transcription_runner.hpp"
 #include "src/serving/audio/cpp/tts_service.hpp"
-#include "src/serving/decision/cpp/decision_service.hpp"
-#include "src/serving/embed/cpp/embedding_service.hpp"
-#include "src/serving/embed/cpp/rerank_service.hpp"
-#include "src/serving/media/media_service/cpp/media_service.hpp"
 #include "src/serving/vision/image_service/cpp/image_service.hpp"
 #include "src/serving/vision/video_jobs/cpp/video_jobs.hpp"
 
@@ -36,8 +31,7 @@ ApiHost::ApiHost(ServedModels models, const ApiLimits& limits,
                  std::function<void()> on_device_lost, const ApiAccess& access)
     : models_(std::move(models)),
       on_device_lost_(std::move(on_device_lost)),
-      metrics_(MetricsEndpoint(models_.backend, models_.embeddings, models_.asr,
-                               models_.rerank)),
+      metrics_(MetricsEndpoint(models_.backend, models_.asr)),
       api_keys_(access.api_key, access.api_key_file) {
   if (const auto keys = api_keys_.table())
     Logger::Info("server",
@@ -67,14 +61,6 @@ void TraceRequest(std::string_view request_id, std::string_view method,
   Trace::Write(record);
 }
 
-bool StartsWith(std::string_view path,
-                std::initializer_list<std::string_view> prefixes) {
-  for (const auto prefix : prefixes)
-    if (path.starts_with(prefix))
-      return true;
-  return false;
-}
-
 bool IsOneOf(std::string_view path,
              std::initializer_list<std::string_view> paths) {
   for (const auto candidate : paths)
@@ -101,24 +87,21 @@ GufoApiHost ApiHost::Table() const {
   GufoApiHost host{};
   host.context = const_cast<ApiHost*>(this);
   host.device_lost_message = Slice(kDeviceLostMessage);
-  host.device_lost = [](void* context) noexcept -> int {
+  host.device_lost = [](void* context, bool lost) noexcept -> int {
     try {
-      return static_cast<ApiHost*>(context)->device_lost() ? 1 : 0;
+      return static_cast<ApiHost*>(context)->device_lost(lost) ? 1 : 0;
     } catch (...) {
       return 0;
     }
   };
   host.jobs = [](void* context, GufoApiJobs* jobs) noexcept {
     const auto& self = *static_cast<ApiHost*>(context);
-    const auto add = [&](const auto& counts) {
-      jobs->counted = true;
-      jobs->queued += counts.queued;
-      jobs->running += counts.running;
-    };
-    if (self.models_.video_jobs != nullptr)
-      add(self.models_.video_jobs->counts());
-    if (self.models_.media != nullptr)
-      add(self.models_.media->job_counts());
+    if (self.models_.video_jobs == nullptr)
+      return;
+    const auto counts = self.models_.video_jobs->counts();
+    jobs->counted = true;
+    jobs->queued = counts.queued;
+    jobs->running = counts.running;
   };
   host.ready = [](void* context, GufoHttpBytesSink model,
                   GufoHttpBytesSink error, void* out) noexcept -> int {
@@ -136,9 +119,7 @@ GufoApiHost ApiHost::Table() const {
     return Ask(error, out, [&] {
       VisitModels(self.models_.backend.get(), self.models_.video_jobs.get(),
                   self.models_.tts.get(), self.models_.asr.get(),
-                  self.models_.images.get(), self.models_.embeddings.get(),
-                  self.models_.decisions.get(), self.models_.rerank.get(),
-                  self.models_.media.get(),
+                  self.models_.images.get(),
                   [&](const GufoApiModel& model) { add(out, &model); });
       return true;
     });
@@ -192,6 +173,7 @@ GufoApiHost ApiHost::Table() const {
     host.authorize = [](void* context, GufoHttpSliceView method,
                         GufoHttpSliceView path, GufoHttpSliceView authorization,
                         std::size_t authorizations, GufoHttpSliceView body,
+                        GufoHttpSliceView service_model,
                         GufoApiAuthorizationFn decide, GufoHttpBytesSink error,
                         void* out) noexcept -> int {
       auto& self = *static_cast<ApiHost*>(context);
@@ -204,7 +186,10 @@ GufoApiHost ApiHost::Table() const {
              .path = Text(path),
              .authorization = Text(authorization),
              .authorizations = authorizations},
-            [&] { return self.route_model(Text(path), Text(body)); });
+            [&] {
+              return self.route_model(Text(path), Text(body),
+                                      Text(service_model));
+            });
         const std::string_view client =
             decision.key != nullptr ? std::string_view(decision.key->name)
                                     : std::string_view();
@@ -220,18 +205,14 @@ GufoApiHost ApiHost::Table() const {
     };
   }
   host.embedding_defaults = EmbeddingDefaults();
-  if (models_.embeddings != nullptr)
-    host.embeddings = EmbeddingHost(*models_.embeddings);
-  if (models_.rerank != nullptr)
-    host.rerank = RerankHost(*models_.rerank);
-  if (models_.decisions != nullptr)
-    host.decisions = DecisionHost(*models_.decisions);
+  host.embeddings = models_.embeddings;
+  host.rerank = models_.rerank;
+  host.decisions = models_.decisions;
+  host.media = models_.media;
   if (text_host_)
     host.text = TextHost(*text_host_);
   if (models_.images)
     host.images = ImageHost(*models_.images);
-  if (models_.media != nullptr)
-    host.media = MediaHost(*models_.media);
   if (models_.video_jobs != nullptr && models_.video_jobs->ready())
     host.video = VideoHost(*models_.video_jobs);
   if (models_.asr != nullptr && models_.asr->ready()) {
@@ -291,14 +272,6 @@ std::optional<std::string> ApiHost::ready_model() const {
     return models_.asr->model_id();
   if (models_.tts != nullptr && models_.tts->ready())
     return models_.tts->model_id();
-  if (models_.embeddings != nullptr && models_.embeddings->ready())
-    return models_.embeddings->model_id();
-  if (models_.rerank != nullptr && models_.rerank->ready())
-    return models_.rerank->model_id();
-  if (models_.media != nullptr && models_.media->ready())
-    return models_.media->model_id();
-  if (models_.decisions != nullptr)
-    return models_.decisions->model_id();
   if (models_.images != nullptr)
     return models_.images->model_id();
   if (models_.video_jobs != nullptr && models_.video_jobs->ready())
@@ -306,10 +279,13 @@ std::optional<std::string> ApiHost::ready_model() const {
   return std::nullopt;
 }
 
-std::string ApiHost::route_model(std::string_view path,
-                                 std::string_view body) const {
+std::string ApiHost::route_model(std::string_view path, std::string_view body,
+                                 std::string_view service_model) const {
   // Mirrors the router (router/src/app.rs). An unconfigured service yields
-  // "": its route answers without reaching any model.
+  // "": its route answers without reaching any model. The router names the
+  // model of a route to a Rust service.
+  if (!service_model.empty())
+    return std::string(service_model);
   const auto& m = models_;
   if (IsOneOf(path, {"/v1/images/generations", "/v1/images/edits"}) ||
       path.starts_with("/sdapi/"))
@@ -319,22 +295,10 @@ std::string ApiHost::route_model(std::string_view path,
     return m.tts != nullptr ? m.tts->model_id() : "";
   if (IsOneOf(path, {"/v1/realtime", "/v1/audio/transcriptions"}))
     return m.asr != nullptr ? m.asr->model_id() : "";
-  if (m.media != nullptr &&
-      StartsWith(path, {"/v1/images/upscale", "/v1/audio/music",
-                        "/v1/audio/sound-effects", "/v1/videos/upscale",
-                        "/v1/videos/interpolate", "/v1/3d/generations"}))
-    return m.media->model_id();
   if (path == "/v1/videos" || path.starts_with("/v1/videos/"))
     return m.video_jobs != nullptr ? "minimax-h3" : "";
   if (path == "/v1/systemone")
-    return m.decisions != nullptr ? m.decisions->model_id() : "";
-  if (m.embeddings != nullptr &&
-      IsOneOf(path, {"/v1/embeddings", "/embeddings", "/embedding"}))
-    return m.embeddings->model_id();
-  if (m.rerank != nullptr &&
-      IsOneOf(path, {"/v1/rerank", "/v1/reranking", "/rerank", "/reranking",
-                     "/v2/rerank"}))
-    return m.rerank->model_id();
+    return "";
   if (m.backend == nullptr)
     return "";
   // Text routes run on the served model their JSON body names, or on the
@@ -387,13 +351,10 @@ std::string ApiHost::admin_sessions() const {
   return body.dump();
 }
 
-bool ApiHost::device_lost() {
-  const bool lost =
-      (models_.backend != nullptr && models_.backend->device_lost()) ||
-      (models_.embeddings != nullptr && models_.embeddings->device_lost()) ||
-      (models_.rerank != nullptr && models_.rerank->device_lost()) ||
-      (models_.media != nullptr && models_.media->device_lost()) ||
-      (models_.images != nullptr && models_.images->device_lost());
+bool ApiHost::device_lost(bool lost) {
+  lost = lost ||
+         (models_.backend != nullptr && models_.backend->device_lost()) ||
+         (models_.images != nullptr && models_.images->device_lost());
   if (!lost)
     return false;
   if (on_device_lost_ &&

@@ -4316,7 +4316,8 @@ ComponentTextCache::Lease::PlannedCaptures(
        false,
        {},
        cache::GridLimit(impl_->cache->budget, private_bytes),
-       branches});
+       branches,
+       CoveredTokens(adapter.Components(), impl_->cache->budget)});
   std::vector<PlannedCapture> captures;
   for (const auto& capture : plan)
     if (!capture.required &&

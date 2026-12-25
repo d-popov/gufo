@@ -22,9 +22,9 @@
 extern "C" {
 #endif
 
-/* The HTTP routes. Routes ported to Rust answer from the data the callbacks
-   below pass; every other request goes to GufoApiHost.handle. All callbacks
-   may run on several threads at once and must not unwind.
+/* The HTTP routes. They answer from the Rust services and the data that the
+   callbacks below pass. All callbacks may run on several threads at once and
+   must not unwind.
 
    A callback that returns int and takes `error` gives 1 after passing its
    data, 0 when there is none, and -1 after passing a message to `error`,
@@ -223,6 +223,8 @@ typedef struct GufoApiDecisionRunner {
   /* NULL without a decision model. */
   const GufoDecisionService* service;
   void* context;
+  /* Takes images and audio besides text. */
+  bool multimodal;
   /* 1 with `request`, or -1 with `error` when `body` is not JSON. */
   int (*parse)(GufoHttpSliceView body, GufoApiDecision** request,
                GufoHttpBytesSink error, void* out);
@@ -230,11 +232,13 @@ typedef struct GufoApiDecisionRunner {
   /* The model it asks for: 1 with `name`, 0 without one, -1 when the name is
      not a string. */
   int (*model)(const GufoApiDecision* request, GufoHttpSliceView* name);
-  /* Answers as `model`; `reply` receives the response's JSON, or the message
-     of another outcome. */
+  /* Answers as `model`, or as the runner calls itself when that is empty;
+     `reply` receives the response's JSON, or the message of another outcome.
+     `milliseconds`, unless NULL, receives how long an answer took, without
+     the writing of its JSON. */
   int (*decide)(void* context, const GufoApiDecision* request,
-                GufoHttpSliceView model, GufoHttpBytesSink reply,
-                GufoHttpBytesSink error, void* out);
+                GufoHttpSliceView model, double* milliseconds,
+                GufoHttpBytesSink reply, GufoHttpBytesSink error, void* out);
 } GufoApiDecisionRunner;
 
 /* An image request: its images, and what the runner made of them. */
@@ -350,167 +354,6 @@ typedef struct GufoApiImageRunner {
   int (*adapters)(void* context, GufoApiImageAdapterFn adapter,
                   GufoHttpBytesSink error, void* out);
 } GufoApiImageRunner;
-
-typedef enum GufoApiMediaCapability {
-  GUFO_API_AUDIO_GENERATION = 0,
-  GUFO_API_FRAME_POSTPROCESS = 1,
-  GUFO_API_OBJECT_GENERATION = 2,
-} GufoApiMediaCapability;
-
-typedef enum GufoApiMediaSupport {
-  GUFO_API_MEDIA_UNSUPPORTED = 0,
-  GUFO_API_MEDIA_OPTIONAL = 1,
-  GUFO_API_MEDIA_REQUIRED = 2,
-} GufoApiMediaSupport;
-
-typedef enum GufoApiOptionType {
-  GUFO_API_OPTION_BOOLEAN = 0,
-  GUFO_API_OPTION_INTEGER = 1,
-  GUFO_API_OPTION_NUMBER = 2,
-  GUFO_API_OPTION_STRING = 3,
-} GufoApiOptionType;
-
-/* An option the model declares, or, with its value, one a request sets. */
-typedef struct GufoApiMediaOption {
-  GufoHttpSliceView name;
-  uint32_t kind; /* GufoApiOptionType */
-  bool boolean;
-  int64_t integer;
-  double number;
-  GufoHttpSliceView text;
-} GufoApiMediaOption;
-
-/* What the model accepts; members of other capabilities are zero. */
-typedef struct GufoApiMediaFacts {
-  GufoHttpSliceView model;
-  uint32_t prompt; /* GufoApiMediaSupport, as the next three */
-  uint32_t image;
-  uint32_t video;
-  uint32_t reference_audio;
-  bool seed;
-  bool steps;
-  bool guidance;
-  bool interpolate;
-  /* The score formats of an audio model, the formats of an object model. */
-  const GufoHttpSliceView* formats;
-  size_t formats_len;
-  const int32_t* factors;
-  size_t factors_len;
-  int32_t max_width; /* 0 without a limit */
-  int32_t max_height;
-  const GufoApiMediaOption* options;
-  size_t options_len;
-} GufoApiMediaFacts;
-
-/* A decoded input. */
-typedef struct GufoApiMediaImage GufoApiMediaImage;
-typedef struct GufoApiMediaAudio GufoApiMediaAudio;
-
-/* The input video: the bytes of an upload, or the content of a job. Neither
-   when both are empty. */
-typedef struct GufoApiMediaVideo {
-  GufoHttpSliceView bytes;
-  GufoHttpSliceView job;
-} GufoApiMediaVideo;
-
-/* What every job is created with. */
-typedef struct GufoApiMediaJobRequest {
-  /* 24 hex digits, or empty for random ones. */
-  GufoHttpSliceView suffix;
-  /* Stops after the model's checks, without a job. */
-  bool check_only;
-  GufoApiMediaVideo video;
-  const GufoApiMediaOption* options;
-  size_t options_len;
-} GufoApiMediaJobRequest;
-
-/* A pointer is null for a field the request does not have. Images and audio
-   are moved out of. */
-typedef struct GufoApiAudioJob {
-  bool music; /* else sound effects */
-  GufoHttpSliceView prompt;
-  GufoHttpSliceView negative_prompt;
-  GufoHttpSliceView lyrics;
-  const GufoHttpSliceView* language;
-  const double* bpm;
-  const GufoHttpSliceView* key;
-  const int32_t* beats_per_bar;
-  const double* duration;
-  GufoHttpSliceView score;
-  GufoHttpSliceView score_format;
-  bool plan_only;
-  const float* guidance;
-  const int32_t* steps;
-  const uint64_t* seed;
-  GufoHttpSliceView response_format;
-  GufoApiMediaImage* image;
-  GufoApiMediaAudio* reference_audio;
-} GufoApiAudioJob;
-
-typedef struct GufoApiObjectJob {
-  GufoHttpSliceView prompt;
-  GufoApiMediaImage* image;
-  const uint64_t* seed;
-  const int32_t* steps;
-  const float* guidance;
-  GufoHttpSliceView format;
-} GufoApiObjectJob;
-
-typedef void (*GufoApiMediaFactsFn)(void* out, const GufoApiMediaFacts* facts);
-/* Why a request has no result: its status, the offending field or nothing,
-   the message and the code. */
-typedef void (*GufoApiMediaRefuseFn)(void* out, int status,
-                                     GufoHttpSliceView param,
-                                     GufoHttpSliceView message,
-                                     GufoHttpSliceView code);
-/* A job that was queued. `metadata` is a JSON object. */
-typedef void (*GufoApiMediaCreatedFn)(void* out, GufoHttpSliceView id,
-                                      int64_t created_at,
-                                      GufoHttpSliceView metadata);
-typedef void (*GufoApiMediaPngFn)(void* out, int32_t width, int32_t height,
-                                  GufoHttpSliceView png);
-
-/* The media model. A call that takes `refuse` passes either its result or a
-   refusal. */
-typedef struct GufoApiMediaRunner {
-  /* NULL without a media model. */
-  void* context;
-  /* NULL when the store could not start. */
-  const GufoMediaJobs* jobs;
-  uint32_t capability; /* GufoApiMediaCapability */
-  void (*facts)(void* context, GufoApiMediaFactsFn facts,
-                GufoApiMediaRefuseFn refuse, void* out);
-  bool (*serves)(void* context, GufoHttpSliceView model);
-  /* Null after a refusal, whose message is the decoder's. */
-  GufoApiMediaImage* (*decode_image)(GufoHttpSliceView bytes, int32_t* width,
-                                     int32_t* height,
-                                     GufoApiMediaRefuseFn refuse, void* out);
-  void (*image_free)(GufoApiMediaImage* image);
-  GufoApiMediaAudio* (*decode_audio)(GufoHttpSliceView bytes,
-                                     GufoApiMediaRefuseFn refuse, void* out);
-  void (*audio_free)(GufoApiMediaAudio* audio);
-  void (*create_audio)(void* context, const GufoApiMediaJobRequest* request,
-                       const GufoApiAudioJob* job,
-                       GufoApiMediaCreatedFn created,
-                       GufoApiMediaRefuseFn refuse, void* out);
-  void (*create_upscale)(void* context, const GufoApiMediaJobRequest* request,
-                         int32_t factor, GufoApiMediaCreatedFn created,
-                         GufoApiMediaRefuseFn refuse, void* out);
-  /* Either `fps` or `multiplier` is not null. */
-  void (*create_interpolate)(void* context,
-                             const GufoApiMediaJobRequest* request,
-                             const double* fps, const double* multiplier,
-                             GufoApiMediaCreatedFn created,
-                             GufoApiMediaRefuseFn refuse, void* out);
-  void (*create_object)(void* context, const GufoApiMediaJobRequest* request,
-                        const GufoApiObjectJob* job,
-                        GufoApiMediaCreatedFn created,
-                        GufoApiMediaRefuseFn refuse, void* out);
-  void (*upscale)(void* context, const GufoApiMediaImage* image, int32_t factor,
-                  const GufoApiMediaOption* options, size_t options_len,
-                  GufoApiCancel cancel, GufoApiMediaPngFn png,
-                  GufoApiMediaRefuseFn refuse, void* out);
-} GufoApiMediaRunner;
 
 /* The parameters of a preset, valid for the call. */
 typedef void (*GufoApiVideoParametersFn)(void* out,
@@ -866,12 +709,15 @@ typedef struct GufoApiHost {
   void* context;
   /* What a lost device answers. */
   GufoHttpSliceView device_lost_message;
-  /* Whether the device is lost; the first call that finds it so runs the
-     shutdown hook. Called from the listener too, so it must not wait. */
-  int (*device_lost)(void* context);
+  /* Whether the device is lost, which `lost` says of the models with a Rust
+     service here; the first call that finds it so runs the shutdown hook.
+     Called from the listener too, so it must not wait. */
+  int (*device_lost)(void* context, bool lost);
   /* Must not wait. */
   void (*jobs)(void* context, GufoApiJobs* jobs);
-  /* Whether a model can serve; `model` receives its ID. */
+  /* These three leave out the embedding, rerank and decision models, whose
+     services tell the routes. `ready` is whether a model can serve; `model`
+     receives its ID. */
   int (*ready)(void* context, GufoHttpBytesSink model, GufoHttpBytesSink error,
                void* out);
   int (*models)(void* context, GufoApiModelFn model, GufoHttpBytesSink error,
@@ -882,15 +728,18 @@ typedef struct GufoApiHost {
                GufoHttpBytesSink error, void* out);
   int (*slots)(void* context, GufoApiSlotFn slot, GufoHttpBytesSink error,
                void* out);
-  /* Renders the Prometheus text. NULL without metrics: no route then. */
+  /* Renders the Prometheus text. NULL without metrics. */
   int (*metrics)(void* context, GufoHttpBytesSink text, GufoHttpBytesSink error,
                  void* out);
   /* Checks the credentials of a request before its route runs; NULL when
      the server takes every request. `authorization` is the Authorization
-     header, and `authorizations` how many the request has. */
+     header, and `authorizations` how many the request has. `service_model`
+     names the model of the Rust service (embeddings, rerank, decisions or
+     media) the route reaches; it is empty for other routes. */
   int (*authorize)(void* context, GufoHttpSliceView method,
                    GufoHttpSliceView path, GufoHttpSliceView authorization,
                    size_t authorizations, GufoHttpSliceView body,
+                   GufoHttpSliceView service_model,
                    GufoApiAuthorizationFn decision, GufoHttpBytesSink error,
                    void* out);
   /* GET /v1/admin/sessions with that Authorization header: 1 with the JSON
@@ -904,7 +753,7 @@ typedef struct GufoApiHost {
   GufoEmbeddingOptions embedding_defaults;
   GufoApiDecisionRunner decisions;
   GufoApiImageRunner images;
-  GufoApiMediaRunner media;
+  const GufoMediaService* media;
   GufoApiVideoRunner video;
   GufoApiSpeechRunner speech;
   GufoApiTranscriptionRunner transcription;

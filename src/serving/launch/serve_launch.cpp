@@ -22,13 +22,9 @@
 #include "src/serving/api/api_server.hpp"
 #include "src/serving/audio/cpp/asr_service.hpp"
 #include "src/serving/audio/cpp/tts_service.hpp"
-#include "src/serving/decision/cpp/decision_service.hpp"
-#include "src/serving/embed/cpp/embedding_service.hpp"
-#include "src/serving/embed/cpp/rerank_service.hpp"
 #include "src/serving/launch/serve_host/cpp/serve_bytes.hpp"
 #include "src/serving/launch/serve_launch_context.hpp"
 #include "src/serving/launch/serve_process.hpp"
-#include "src/serving/media/media_service/cpp/media_service.hpp"
 #include "src/serving/text/inference_backend.hpp"
 #include "src/serving/vision/image_service/cpp/image_service.hpp"
 #include "src/serving/vision/video_jobs/cpp/video_jobs.hpp"
@@ -54,20 +50,8 @@ std::optional<ServeResult> Launch(ServeLaunchContext& context,
   return LaunchSpeechServer(context, config);
 }
 std::optional<ServeResult> Launch(ServeLaunchContext& context,
-                                  EmbeddingServeConfig& config) {
-  return LaunchEmbeddingServer(context, config);
-}
-std::optional<ServeResult> Launch(ServeLaunchContext& context,
-                                  DecisionServeConfig& config) {
-  return LaunchDecisionServer(context, config);
-}
-std::optional<ServeResult> Launch(ServeLaunchContext& context,
-                                  RerankServeConfig& config) {
-  return LaunchRerankServer(context, config);
-}
-std::optional<ServeResult> Launch(ServeLaunchContext& context,
-                                  MediaServeConfig& config) {
-  return LaunchMediaServer(context, config);
+                                  ModelServeConfig& config) {
+  return LaunchModelServer(context, config);
 }
 
 ext::Capability CapabilityOf(const TextServeConfig& /*config*/) {
@@ -83,17 +67,8 @@ ext::Capability CapabilityOf(const SpeechServeConfig& config) {
   return config.tts ? ext::Capability::kSpeechSynthesis
                     : ext::Capability::kSpeechRecognition;
 }
-ext::Capability CapabilityOf(const EmbeddingServeConfig& /*config*/) {
-  return ext::Capability::kEmbeddings;
-}
-ext::Capability CapabilityOf(const DecisionServeConfig& /*config*/) {
-  return ext::Capability::kDecision;
-}
-ext::Capability CapabilityOf(const RerankServeConfig& /*config*/) {
-  return ext::Capability::kRerank;
-}
-ext::Capability CapabilityOf(const MediaServeConfig& config) {
-  return MediaProviderCapability(config.capability);
+ext::Capability CapabilityOf(const ModelServeConfig& config) {
+  return config.capability;
 }
 
 /// Why this server cannot run `model`, as far as its provider's metadata
@@ -267,10 +242,10 @@ ServeResult ServeLaunchContext::Serve() {
        .tts = services_.tts,
        .asr = services_.asr,
        .images = services_.images,
-       .embeddings = services_.embeddings,
-       .decisions = services_.decisions,
-       .rerank = services_.rerank,
-       .media = services_.media},
+       .embeddings = services_.model.embeddings,
+       .rerank = services_.model.rerank,
+       .decisions = services_.model.decisions,
+       .media = services_.model.media},
       {.max_request_body_bytes = server_.max_request_body_bytes,
        .max_connections = server_.max_connections},
       [&device_lost] {

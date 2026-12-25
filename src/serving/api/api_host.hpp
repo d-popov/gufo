@@ -1,6 +1,8 @@
 #ifndef GUFO_SERVING_API_API_HOST_HPP_
 #define GUFO_SERVING_API_API_HOST_HPP_
 
+#include <gufo/api.h>
+
 #include <atomic>
 #include <cstddef>
 #include <filesystem>
@@ -13,18 +15,12 @@
 #include "src/serving/api/api_keys.hpp"
 #include "src/serving/text/text_generation_backend.hpp"
 
-struct GufoApiHost;
-
 namespace gufo::server {
 
 class VideoJobService;
 class TtsService;
 class AsrService;
 class ImageService;
-class EmbeddingService;
-class DecisionService;
-class RerankService;
-class MediaService;
 
 /// The models one server answers for; the ones it does not serve are null.
 struct ServedModels {
@@ -33,10 +29,11 @@ struct ServedModels {
   std::shared_ptr<TtsService> tts{};
   std::shared_ptr<AsrService> asr{};
   std::shared_ptr<ImageService> images{};
-  std::shared_ptr<EmbeddingService> embeddings{};
-  std::shared_ptr<DecisionService> decisions{};
-  std::shared_ptr<RerankService> rerank{};
-  std::shared_ptr<MediaService> media{};
+  /// What these four point to outlives the server.
+  GufoApiModelRunner embeddings{};
+  GufoApiModelRunner rerank{};
+  GufoApiDecisionRunner decisions{};
+  const GufoMediaService* media{};
 };
 
 /// The limits of a server that its models depend on.
@@ -80,14 +77,18 @@ public:
   [[nodiscard]] GufoApiHost Table() const;
 
 private:
-  /// The ID of a model that can serve now, if any.
+  /// The ID of a model that can serve now, if any; like `device_lost`, without
+  /// the models whose Rust service the routes ask. `lost` is what those say.
   std::optional<std::string> ready_model() const;
-  bool device_lost();
+  bool device_lost(bool lost);
   /// The served model of the service the route of `path` dispatches to, or
   /// "" when that service is not configured. Text routes run on the served
   /// model their JSON body names (session classes), or on the first one.
+  /// `service_model` is the model of the Rust service a route reaches, which
+  /// the router names.
   [[nodiscard]] std::string route_model(std::string_view path,
-                                        std::string_view body) const;
+                                        std::string_view body,
+                                        std::string_view service_model) const;
   /// The admin view of queued, running and finished requests, as JSON.
   [[nodiscard]] std::string admin_sessions() const;
 

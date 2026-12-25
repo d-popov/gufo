@@ -1215,6 +1215,7 @@
         "tests/functional/requirements.txt",
         "tools/ci/linux_artifact.py",
         "tools/ci/devlab_artifact.py",
+        "tools/ci/devlab_status.py",
         "tools/ci/linux-checked.nix",
         "tools/ci/ctest_bundle.py",
         "tools/ci/runtime_bundle.py",
@@ -1333,6 +1334,7 @@
         ".github/workflows/benchmarks-website.yml",
         ".github/workflows/caches.yml",
         ".github/workflows/checks.yml",
+        ".github/workflows/closed-pr.yml",
         ".github/workflows/devlab-comment.yml",
         ".github/workflows/devlab-windows.yml",
         ".github/workflows/docs-website.yml",
@@ -1366,7 +1368,6 @@
         "src/models/yue2/**",
         "src/ext/audio_generation*",
         "include/gufo/ext/experimental/audio_generation.hpp",
-        "src/serving/api/media_*",
         "src/serving/api/router/src/media*",
         "src/cli/dispatch/src/serve/media.rs",
         "tests/functional/music_service.py",
@@ -1464,7 +1465,9 @@
       "id": "service-host",
       "priority": 10,
       "paths": [
-        "src/serving/launch/serve_host/**"
+        "src/serving/launch/serve_host/**",
+        "src/serving/launch/model_serve_launch.*",
+        "src/cli/dispatch/src/serve/model.rs"
       ],
       "owners": [
         "qwen3-reranker-0.6b",

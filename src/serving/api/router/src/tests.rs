@@ -5,15 +5,15 @@ use crate::app::{Api, Call, Entry, Methods, answer_call, route_of, routes};
 use crate::ffi::{
     GUFO_API_IMAGE_OK, GUFO_API_RUN_INVALID, GUFO_API_RUN_OK, GufoApiCacheEvents, GufoApiCancel,
     GufoApiDecisionRunner, GufoApiFloats, GufoApiHost, GufoApiImage, GufoApiImageMetrics,
-    GufoApiImageOptions, GufoApiImageRunner, GufoApiInputs, GufoApiJobs, GufoApiMediaRunner,
-    GufoApiModelFn, GufoApiModelRunner, GufoApiPixels, GufoApiReport, GufoApiRequestLog,
-    GufoApiSocketModels, GufoApiSpeechRunner, GufoApiTextRunner, GufoApiTranscriptionRunner,
-    GufoApiVideoRunner,
+    GufoApiImageOptions, GufoApiImageRunner, GufoApiInputs, GufoApiJobs, GufoApiModelFn,
+    GufoApiModelRunner, GufoApiPixels, GufoApiReport, GufoApiRequestLog, GufoApiSocketModels,
+    GufoApiSpeechRunner, GufoApiTextRunner, GufoApiTranscriptionRunner, GufoApiVideoRunner,
 };
-use crate::host::{Host, Raised, view};
+use crate::host::{Host, Raised, bytes, view};
 use crate::reply::{Answer, Answered};
 use gufo_audio::clip::GufoTranscriptionRunner;
 use gufo_audio::speech::GufoSpeechRunner;
+use gufo_decision::GufoDecisionService;
 use gufo_embed::{Capability, GufoEmbedService, Prompts, Service};
 use gufo_embedding_request::GufoEmbeddingOptions;
 use gufo_ffi::testing::{OneRefusal, pause_refusal, refuse_nth};
@@ -53,10 +53,12 @@ pub struct Gate {
     /// Whether the device is lost, and how often the server was told so.
     pub lost: AtomicBool,
     pub told: AtomicUsize,
+    /// The log waits at the gate with the next request's record.
+    pub hold_record: AtomicBool,
 }
 
 impl Gate {
-    fn hold(&self, held: bool) {
+    pub fn hold(&self, held: bool) {
         self.state.lock().unwrap().held = held;
         self.changed.notify_all();
     }
@@ -69,6 +71,11 @@ impl Gate {
         state.waiting -= 1;
         state.served += 1;
         self.changed.notify_all();
+    }
+
+    /// Waits until `count` calls wait at the gate.
+    pub fn wait_for(&self, count: usize) {
+        self.wait(|state| state.waiting == count);
     }
 
     fn wait(&self, ready: impl Fn(&State) -> bool) {
@@ -103,13 +110,13 @@ fn gated<'a>(host: &'a Host, _: &'a Call<'a>) -> Result<Answered<'a>, Raised> {
     Ok(Answer::ok(b"gated".to_vec()))
 }
 
-extern "C" fn device_lost(_: *mut c_void) -> c_int {
-    0
+extern "C" fn device_lost(_: *mut c_void, lost: bool) -> c_int {
+    lost.into()
 }
 
 /// The state of the gate, which is the context of a `Server`'s table.
 #[allow(unsafe_code)]
-extern "C" fn gate_lost(context: *mut c_void) -> c_int {
+extern "C" fn gate_lost(context: *mut c_void, _: bool) -> c_int {
     // SAFETY: as in `enter`.
     let gate = unsafe { &*context.cast::<Gate>() };
     let lost = gate.lost.load(Ordering::SeqCst);
@@ -141,25 +148,22 @@ extern "C" fn log_enabled(_: *mut c_void, _: u32) -> c_int {
 extern "C" fn log(_: *mut c_void, _: u32, _: GufoHttpSliceView, _: GufoHttpSliceView) {}
 extern "C" fn log_request(_: *mut c_void, _: *const GufoApiRequestLog) {}
 
+extern "C" fn log_all(_: *mut c_void, _: u32) -> c_int {
+    1
+}
+
+#[allow(unsafe_code)]
+extern "C" fn gate_record(context: *mut c_void, _: *const GufoApiRequestLog) {
+    // SAFETY: as in `enter`.
+    let gate = unsafe { &*context.cast::<Gate>() };
+    if gate.hold_record.swap(false, Ordering::SeqCst) {
+        gate.pass();
+    }
+}
+
 pub const NO_SPEECH: GufoApiSpeechRunner =
     GufoApiSpeechRunner { service: std::ptr::null(), runner: GufoSpeechRunner::NONE };
 
-pub const NO_MEDIA: GufoApiMediaRunner = GufoApiMediaRunner {
-    context: std::ptr::null_mut(),
-    jobs: std::ptr::null(),
-    capability: 0,
-    facts: None,
-    serves: None,
-    decode_image: None,
-    image_free: None,
-    decode_audio: None,
-    audio_free: None,
-    create_audio: None,
-    create_upscale: None,
-    create_interpolate: None,
-    create_object: None,
-    upscale: None,
-};
 pub const NO_VIDEO: GufoApiVideoRunner = GufoApiVideoRunner {
     context: std::ptr::null_mut(),
     jobs: std::ptr::null(),
@@ -216,12 +220,13 @@ pub fn table(context: *mut c_void) -> GufoApiHost {
         decisions: GufoApiDecisionRunner {
             service: std::ptr::null(),
             context: std::ptr::null_mut(),
+            multimodal: false,
             parse: None,
             free: None,
             model: None,
             decide: None,
         },
-        media: NO_MEDIA,
+        media: std::ptr::null(),
         video: NO_VIDEO,
         speech: NO_SPEECH,
         transcription: GufoApiTranscriptionRunner {
@@ -264,7 +269,7 @@ pub fn table(context: *mut c_void) -> GufoApiHost {
 pub struct Server {
     server: Arc<GufoHttpServer>,
     pub gate: Arc<Gate>,
-    port: u16,
+    pub port: u16,
     run: Option<JoinHandle<()>>,
 }
 
@@ -286,6 +291,8 @@ impl Server {
         let gate = Arc::new(Gate::default());
         let table = GufoApiHost {
             device_lost: Some(gate_lost),
+            log_enabled: Some(log_all),
+            log_request: Some(gate_record),
             ..table(Arc::as_ptr(&gate).cast_mut().cast())
         };
         let address = "127.0.0.1";
@@ -379,7 +386,7 @@ fn the_connection_limit_counts_running_handlers() {
         let server = Server::start(2);
         server.gate.hold(true);
         let held = [server.get(path), server.get(path)];
-        server.gate.wait(|state| state.waiting == 2);
+        server.gate.wait_for(2);
         for other in ROUTES {
             assert_eq!(status(server.get(other)), 503, "{other} beside {path}");
         }
@@ -397,7 +404,7 @@ fn a_client_that_leaves_keeps_its_place_until_the_handler_returns() {
         let server = Server::start(1);
         server.gate.hold(true);
         let client = server.get(path);
-        server.gate.wait(|state| state.waiting == 1);
+        server.gate.wait_for(1);
         client.shutdown(Shutdown::Both).unwrap();
         drop(client);
         std::thread::sleep(Duration::from_millis(50));
@@ -444,7 +451,7 @@ fn stopping_waits_for_running_handlers() {
         let mut server = Server::start(4);
         server.gate.hold(true);
         let client = server.get(path);
-        server.gate.wait(|state| state.waiting == 1);
+        server.gate.wait_for(1);
         server.stop();
         let run = server.run.take().unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -494,7 +501,7 @@ fn announced_bodies_that_never_arrive_use_no_memory() {
 }
 
 #[allow(unsafe_code)]
-extern "C" fn flagged(context: *mut c_void) -> c_int {
+extern "C" fn flagged(context: *mut c_void, _: bool) -> c_int {
     // SAFETY: the context is the test's flag.
     c_int::from(unsafe { &*context.cast::<AtomicBool>() }.load(Ordering::Relaxed))
 }
@@ -629,6 +636,67 @@ fn a_device_lost_during_a_request_replaces_its_answer() {
     assert_eq!(answer.status, 200, "{}", String::from_utf8_lossy(&answer.body));
     let answer = embed(&service, answers_and_loses_device, new_inputs).unwrap();
     assert_eq!((answer.status, answer.error_code), (503, Some("device_lost".into())));
+}
+
+extern "C" fn not_ready(
+    _: *mut c_void,
+    _: GufoHttpBytesSink,
+    _: GufoHttpBytesSink,
+    _: *mut c_void,
+) -> c_int {
+    0
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn the_services_say_what_they_serve() {
+    let embed = |capability, name: &str, runner| -> GufoEmbedService {
+        let names = ServedNames::new([name.into(), b"alias".to_vec()]);
+        Service::new(capability, names, Prompts::default(), runner).into()
+    };
+    let unready = embed(Capability::Embedding, "e", Err(b"no model".to_vec()));
+    let ready = embed(Capability::Embedding, "e", Ok(()));
+    let rerank = embed(Capability::Rerank, "r", Ok(()));
+    let decision = gufo_decision::Service::new(ServedNames::new([b"d".to_vec()]), Vec::new());
+    let decision = GufoDecisionService::from(decision);
+    let facts = |edit: &dyn Fn(&mut GufoApiHost)| {
+        let mut table = table(std::ptr::null_mut());
+        table.ready = Some(not_ready);
+        edit(&mut table);
+        // SAFETY: the callbacks and the services outlive the host.
+        let host = unsafe { Host::new(&table) }.unwrap();
+        let mut models = Vec::new();
+        host.models(|model| {
+            let id = String::from_utf8_lossy(bytes(&model.id)).into_owned();
+            models.push(format!("{id} {}", model.modalities));
+        })
+        .unwrap();
+        let ready = host.ready().unwrap().map(|id| String::from_utf8(id).unwrap());
+        let metrics = String::from_utf8(host.metrics().unwrap()).unwrap();
+        let kind = ["gufo_embedding", "gufo_rerank"].into_iter().find(|k| metrics.contains(k));
+        assert_eq!(host.has_metrics(), kind.is_some());
+        (ready.unwrap_or_default(), models.join(","), kind.unwrap_or_default())
+    };
+    assert_eq!(facts(&|_| {}), (String::new(), String::new(), ""));
+    assert_eq!(
+        facts(&|table| table.embeddings.service = &raw const unready),
+        (String::new(), String::new(), "gufo_embedding")
+    );
+    let every = |table: &mut GufoApiHost| {
+        table.embeddings.service = &raw const ready;
+        table.rerank.service = &raw const rerank;
+        table.decisions.service = &raw const decision;
+        table.decisions.multimodal = true;
+    };
+    assert_eq!(facts(&every), ("e".into(), "e 0,alias 0,r 0,alias 0,d 7".into(), "gufo_embedding"));
+    assert_eq!(
+        facts(&|table| {
+            every(table);
+            table.embeddings.service = &raw const unready;
+            table.decisions.multimodal = false;
+        }),
+        ("r".into(), "r 0,alias 0,d 1".into(), "gufo_embedding")
+    );
 }
 
 #[test]
@@ -777,8 +845,8 @@ pub fn refuse_each(host: &Host, path: &str, body: &str, status: u16) -> usize {
         let ((status, text), refused) = refuse_nth(nth, run);
         if !refused {
             assert_eq!((status, text.len()), (whole.0, whole.1.len()), "{start}");
-            // `created` is the time, and each video job has its own ID.
-            let varies = path.starts_with("/v1/images") || path == "/v1/videos";
+            // `created` is the time, and each job has its own ID.
+            let varies = path.starts_with("/v1/images") || path == "/v1/videos" || status == 202;
             assert!(text == whole.1 || varies, "{start}");
             return nth - 1;
         }
