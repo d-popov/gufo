@@ -129,7 +129,7 @@ impl Admission {
             return Ok(Self { client, refusal: None });
         }
         let status = u16::try_from(decision.status).unwrap_or(403);
-        let kind = String::from_utf8_lossy(bytes(&decision.r#type));
+        let kind = String::from_utf8_lossy(bytes(&decision.kind));
         let code = String::from_utf8_lossy(bytes(&decision.code)).into_owned();
         let mut refusal = Answer::error_from(status, bytes(&decision.message), &kind, code)?;
         if status == 401 {

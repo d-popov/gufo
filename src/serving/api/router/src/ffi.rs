@@ -116,7 +116,7 @@ pub struct GufoApiAuthorization {
     pub client: GufoHttpSliceView,
     pub status: c_int,
     pub message: GufoHttpSliceView,
-    pub r#type: GufoHttpSliceView,
+    pub kind: GufoHttpSliceView,
     pub code: GufoHttpSliceView,
 }
 

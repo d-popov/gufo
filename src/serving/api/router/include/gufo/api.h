@@ -108,7 +108,7 @@ typedef struct GufoApiRequestLog {
 #define GUFO_API_LOG_ERROR 3u
 
 /* What `authorize` decided. A refused request gets `status` and an error
-   body of `message`, `type` and `code`; 401 adds `WWW-Authenticate: Bearer`.
+   body of `message`, `kind` (its `type`) and `code`; 401 adds `WWW-Authenticate: Bearer`.
    An allowed one is counted to `client` when that is not empty: the name of
    the key that authorized it, which its log lines name too. */
 typedef struct GufoApiAuthorization {
@@ -116,7 +116,7 @@ typedef struct GufoApiAuthorization {
   GufoHttpSliceView client;
   int status;
   GufoHttpSliceView message;
-  GufoHttpSliceView type;
+  GufoHttpSliceView kind;
   GufoHttpSliceView code;
 } GufoApiAuthorization;
 

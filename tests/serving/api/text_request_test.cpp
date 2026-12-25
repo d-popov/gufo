@@ -60,19 +60,21 @@ public:
       const gufo::sampling::SamplingConfig& sampling,
       const CancellationCheck& cancelled, bool stream, bool ignore_eos,
       std::string_view client, const std::vector<std::string>& stops,
-      bool progress, bool cache_prompt, bool cache_persist, bool cache_capture,
+      bool progress, bool cache_prompt, std::string_view model,
+      bool cache_persist, bool cache_capture,
       std::span<const ext::TextLoraScale> lora) override {
     Ask("start_complete", lora);
     return TextGenerationBackend::start_complete(
         prompt, max_tokens, sampling, cancelled, stream, ignore_eos, client,
-        stops, progress, cache_prompt, cache_persist, cache_capture);
+        stops, progress, cache_prompt, model, cache_persist, cache_capture);
   }
   Result complete(std::string_view prompt, std::size_t max_tokens,
                   const gufo::sampling::SamplingConfig& sampling,
                   const CancellationCheck&, const TokenCallback&,
                   std::string_view client,
                   const std::vector<std::string>& stops, bool cache_prompt,
-                  bool cache_persist, bool cache_capture) override {
+                  std::string_view, bool cache_persist,
+                  bool cache_capture) override {
     asked << "complete " << prompt << ' ' << max_tokens << ' ' << client << ' '
           << cache_prompt << cache_persist << cache_capture << ' '
           << sampling.temperature << ' ' << sampling.top_k << ' '

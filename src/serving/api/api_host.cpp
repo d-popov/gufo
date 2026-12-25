@@ -180,16 +180,16 @@ GufoApiHost ApiHost::Table() const {
       return Ask(error, out, [&] {
         // At most once a second; a changed file applies without a restart.
         self.api_keys_.reload_if_changed();
-        const auto decision = AuthorizeRequest(
-            self.api_keys_,
-            {.method = Text(method),
-             .path = Text(path),
-             .authorization = Text(authorization),
-             .authorizations = authorizations},
-            [&] {
-              return self.route_model(Text(path), Text(body),
-                                      Text(service_model));
-            });
+        const auto decision =
+            AuthorizeRequest(self.api_keys_,
+                             {.method = Text(method),
+                              .path = Text(path),
+                              .authorization = Text(authorization),
+                              .authorizations = authorizations},
+                             [&] {
+                               return self.route_model(Text(path), Text(body),
+                                                       Text(service_model));
+                             });
         const std::string_view client =
             decision.key != nullptr ? std::string_view(decision.key->name)
                                     : std::string_view();
@@ -197,7 +197,7 @@ GufoApiHost ApiHost::Table() const {
                                           .client = Slice(client),
                                           .status = decision.status,
                                           .message = Slice(decision.message),
-                                          .type = Slice(decision.type),
+                                          .kind = Slice(decision.type),
                                           .code = Slice(decision.code)};
         decide(out, &answer);
         return true;

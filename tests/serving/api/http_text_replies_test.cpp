@@ -158,7 +158,7 @@ public:
       const gufo::sampling::SamplingConfig& sampling,
       const CancellationCheck& cancelled, bool stream, bool ignore_eos,
       std::string_view client, const std::vector<std::string>& stops,
-      bool progress, bool, bool, bool,
+      bool progress, bool, std::string_view, bool, bool,
       std::span<const ext::TextLoraScale> lora) override {
     transcript << "asked: prompt=" << prompt << " tokens=" << max_tokens
                << " logprobs=" << sampling.logprobs.has_value()
@@ -176,8 +176,8 @@ public:
   Result complete(std::string_view, std::size_t,
                   const gufo::sampling::SamplingConfig&,
                   const CancellationCheck&, const TokenCallback&,
-                  std::string_view, const std::vector<std::string>&, bool, bool,
-                  bool) override {
+                  std::string_view, const std::vector<std::string>&, bool,
+                  std::string_view, bool, bool) override {
     throw std::logic_error("the routes start their requests");
   }
 

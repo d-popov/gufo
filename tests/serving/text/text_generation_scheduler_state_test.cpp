@@ -568,12 +568,12 @@ TEST_CASE("TestBackendRefusesWhatTheRunnerCannotHonor") {
     attempt([&] { (void)backend.chat(request, 1, sampling, {}, {}); });
     attempt([&] { (void)backend.start_chat(request, 1, sampling, {}, false); });
     attempt([&] {
-      (void)backend.complete("Hi", 1, sampling, {}, {}, "", {}, true, true,
+      (void)backend.complete("Hi", 1, sampling, {}, {}, "", {}, true, {}, true,
                              true);
     });
     attempt([&] {
       (void)backend.start_complete("Hi", 1, sampling, {}, false, false, "", {},
-                                   false, true, true, true, {});
+                                   false, true, {}, true, true, {});
     });
     return count;
   };
@@ -634,9 +634,10 @@ TEST_CASE("TestRawCompletionDefaultsFollowTheServerThinkingMode") {
   Expect(sampling.presence_penalty == 1.5F, "the preset applies");
   bool refused = false;
   try {
-    (void)backend.complete("Hi", 1, sampling, {}, {}, "", {}, true, true, true);
+    (void)backend.complete("Hi", 1, sampling, {}, {}, "", {}, true, {}, true,
+                           true);
     (void)backend.start_complete("Hi", 1, sampling, {}, false, false, "", {},
-                                 false, true, true, true, {});
+                                 false, true, {}, true, true, {});
   } catch (const std::invalid_argument&) {
     refused = true;
   }
